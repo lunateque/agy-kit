@@ -19,6 +19,9 @@ const (
 )
 
 func runMenu() int {
+	restoreOut := prepareMenuOutput()
+	defer restoreOut()
+
 	selected := 0
 	statusMsg := ""
 

@@ -8,12 +8,12 @@ import (
 	"time"
 )
 
-func Run() int {
+func Run(version string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	mgr := newJobManager()
-	srv := newMCPServer(mgr, os.Stdout)
+	srv := newMCPServer(mgr, os.Stdout, version)
 
 	_ = srv.serve(ctx, os.Stdin)
 

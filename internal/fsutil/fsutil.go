@@ -30,24 +30,28 @@ func SafeID(id string) string {
 // preventing path traversal for account names and conversation IDs.
 func ValidateStrictID(id string) error {
 	if id == "" || len(id) > 128 {
-		return errors.New("invalid conversation id length")
+		return errors.New("invalid id length")
 	}
 	for _, r := range id {
 		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
-			return errors.New("conversation id contains invalid characters")
+			return errors.New("id contains invalid characters")
 		}
 	}
 	return nil
 }
 
 // ValidateSafeArg checks that a CLI flag value (model, session_id, thinking)
-// contains only safe characters and cannot inject shell metacharacters.
+// contains only safe characters, cannot be parsed as a CLI option, and cannot
+// inject shell metacharacters.
 func ValidateSafeArg(val string) error {
 	if val == "" {
 		return nil
 	}
 	if len(val) > 128 {
 		return errors.New("argument exceeds 128 characters")
+	}
+	if val[0] == '-' {
+		return errors.New("argument must not start with '-'")
 	}
 	for _, r := range val {
 		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
@@ -109,9 +113,8 @@ func SaveJSONIndentAtomic(path string, v any) error {
 	return WriteBytesAtomic(path, data)
 }
 
-// WithKernelLock runs fn ONLY if it successfully acquires the OS-level exclusive
-// lock within waitTimeout. Returns false without calling fn if the lock times out
-// or fails, guaranteeing no unlocked concurrent critical section ever runs.
+// WithKernelLock runs fn under an exclusive OS file lock. It returns false
+// without running fn if the lock cannot be acquired within waitTimeout.
 func WithKernelLock(lockPath string, waitTimeout time.Duration, fn func()) bool {
 	deadline := time.Now().Add(waitTimeout)
 	var lk *FileLock

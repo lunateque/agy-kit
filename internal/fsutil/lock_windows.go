@@ -54,7 +54,7 @@ func TryLockFile(lockPath string) (*FileLock, error) {
 	)
 	if r == 0 {
 		_ = f.Close()
-		if callErr == errLockViolation || callErr == errSharingViolation {
+		if errors.Is(callErr, errLockViolation) || errors.Is(callErr, errSharingViolation) {
 			return nil, ErrLocked
 		}
 		return nil, callErr

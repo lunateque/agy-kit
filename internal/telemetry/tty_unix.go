@@ -15,17 +15,11 @@ type winsize struct {
 	Ypixel uint16
 }
 
-func detectTTYWidth() int {
-	f, err := os.Open("/dev/tty")
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-
+func ioctlTTYWidth(fd uintptr) int {
 	var ws winsize
 	_, _, errno := syscall.Syscall(
 		syscall.SYS_IOCTL,
-		f.Fd(),
+		fd,
 		uintptr(syscall.TIOCGWINSZ),
 		uintptr(unsafe.Pointer(&ws)),
 	)
@@ -33,4 +27,18 @@ func detectTTYWidth() int {
 		return 0
 	}
 	return int(ws.Col)
+}
+
+func detectTTYWidth() int {
+	if f, err := os.Open("/dev/tty"); err == nil {
+		w := ioctlTTYWidth(f.Fd())
+		_ = f.Close()
+		if w > 0 {
+			return w
+		}
+	}
+	if w := ioctlTTYWidth(os.Stdout.Fd()); w > 0 {
+		return w
+	}
+	return ioctlTTYWidth(os.Stderr.Fd())
 }

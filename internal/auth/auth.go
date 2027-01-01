@@ -114,20 +114,50 @@ func extractMeta(rawJSON string) (email, expiry, refreshFP string) {
 	return email, expiry, refreshFP
 }
 
-func matchesActive(sc StoredCred, activeEmail, activeFP string) bool {
-	if activeFP != "" {
-		fp := sc.RefreshFP
+func storedMeta(sc StoredCred) (email, expiry, fp string) {
+	email, expiry, fp = sc.Email, sc.TokenExpiry, sc.RefreshFP
+	if email == "" || expiry == "" || fp == "" {
+		e2, exp2, fp2 := extractMeta(sc.RawJSON)
+		if email == "" {
+			email = e2
+		}
+		if expiry == "" {
+			expiry = exp2
+		}
 		if fp == "" {
-			_, _, fp = extractMeta(sc.RawJSON)
-		}
-		if fp != "" {
-			return fp == activeFP
+			fp = fp2
 		}
 	}
-	if activeEmail != "" && sc.Email != "" {
-		return strings.EqualFold(activeEmail, sc.Email)
+	return email, expiry, fp
+}
+
+// matchActiveIndex returns the index of the saved profile matching the active
+// live credential. Exact refresh-token fingerprint match takes priority; if
+// none matches (e.g. after refresh token rotation or re-login), a unique email
+// match is used.
+func matchActiveIndex(creds []StoredCred, activeEmail, activeFP string) int {
+	if activeFP != "" {
+		for i, sc := range creds {
+			_, _, fp := storedMeta(sc)
+			if fp != "" && fp == activeFP {
+				return i
+			}
+		}
 	}
-	return false
+	if activeEmail != "" {
+		idx := -1
+		for i, sc := range creds {
+			email, _, _ := storedMeta(sc)
+			if email != "" && strings.EqualFold(activeEmail, email) {
+				if idx != -1 {
+					return -1 // ambiguous email match
+				}
+				idx = i
+			}
+		}
+		return idx
+	}
+	return -1
 }
 
 func Current() (*AccountInfo, error) {
@@ -190,6 +220,20 @@ func Save(name string) (*AccountInfo, error) {
 		TokenExpiry: expiry,
 	}
 
+	// Back up an overwritten profile when it belongs to a different account.
+	existingPath := filepath.Join(dir, name+".json")
+	if prev, perr := loadStoredCred(existingPath); perr == nil {
+		prevEmail, _, prevFP := storedMeta(prev)
+		sameFP := fp != "" && prevFP != "" && fp == prevFP
+		sameEmail := email != "" && prevEmail != "" && strings.EqualFold(email, prevEmail)
+		if !sameFP && !sameEmail && len(bytes.TrimSpace([]byte(prev.RawJSON))) > 0 {
+			backupPath := filepath.Join(dir, ".last-unsaved.bak")
+			if berr := writePrivateAtomic(backupPath, []byte(prev.RawJSON)); berr != nil {
+				return nil, fmt.Errorf("failed to back up existing profile %q before overwrite: %w", name, berr)
+			}
+		}
+	}
+
 	if err := writeStoredCred(dir, name, sc); err != nil {
 		return nil, fmt.Errorf("failed to save account file: %w", err)
 	}
@@ -204,26 +248,42 @@ func Save(name string) (*AccountInfo, error) {
 	}, nil
 }
 
-// syncActiveProfile persists any refreshed token from the live credential
-// store back into its matching saved profile before switching away.
-// Returns the name of the updated profile, if any.
-func syncActiveProfile() string {
+// syncActiveProfile persists any refreshed or rotated token from the live
+// credential store back into its matching saved profile before switching away.
+// If the active login does not match any saved profile (or contains invalid
+// non-empty bytes), the raw bytes are backed up to .last-unsaved.bak (0600) in
+// AGY_AUTH_DIR. Read errors other than os.ErrNotExist and write errors are
+// returned so callers abort before overwriting the live credential store.
+func syncActiveProfile() (string, error) {
 	raw, err := readCredFn(TargetGeminiAntigravity)
-	if err != nil || len(raw.Blob) == 0 {
-		return ""
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("cannot read active credential from %s before switching: %w", liveCredBackendName(), err)
 	}
-	if validateCredJSON(raw.Blob) != nil {
-		return ""
-	}
-	activeEmail, activeExpiry, activeFP := extractMeta(string(raw.Blob))
-	if activeEmail == "" && activeFP == "" {
-		return ""
+	if len(bytes.TrimSpace(raw.Blob)) == 0 {
+		return "", nil
 	}
 	dir := baseDir()
+	if validateCredJSON(raw.Blob) != nil {
+		backupPath := filepath.Join(dir, ".last-unsaved.bak")
+		if berr := writePrivateAtomic(backupPath, raw.Blob); berr != nil {
+			return "", fmt.Errorf("failed to back up invalid active credential before switching: %w", berr)
+		}
+		return "", nil
+	}
+	activeEmail, activeExpiry, activeFP := extractMeta(string(raw.Blob))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ""
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("cannot read auth dir %s before switching: %w", dir, err)
 	}
+
+	var names []string
+	var creds []StoredCred
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -232,31 +292,41 @@ func syncActiveProfile() string {
 		if fsutil.ValidateStrictID(name) != nil {
 			continue
 		}
-		data, err := fsutil.ReadFileShared(filepath.Join(dir, e.Name()))
-		if err != nil {
+		data, rerr := fsutil.ReadFileShared(filepath.Join(dir, e.Name()))
+		if rerr != nil {
 			continue
 		}
 		var sc StoredCred
-		if err := json.Unmarshal(data, &sc); err != nil {
+		if json.Unmarshal(data, &sc) != nil {
 			continue
 		}
-		if matchesActive(sc, activeEmail, activeFP) {
-			if sc.RawJSON == string(raw.Blob) && sc.RefreshFP == activeFP && sc.Email == activeEmail {
-				return ""
-			}
-			sc.Name = name
-			sc.Email = activeEmail
-			sc.RefreshFP = activeFP
-			sc.RawJSON = string(raw.Blob)
-			sc.TokenExpiry = activeExpiry
-			sc.SavedAt = time.Now().UTC()
-			if err := writeStoredCred(dir, name, sc); err == nil {
-				return name
-			}
-			return ""
-		}
+		names = append(names, name)
+		creds = append(creds, sc)
 	}
-	return ""
+
+	if idx := matchActiveIndex(creds, activeEmail, activeFP); idx >= 0 {
+		name := names[idx]
+		sc := creds[idx]
+		if sc.RawJSON == string(raw.Blob) && sc.RefreshFP == activeFP && sc.Email == activeEmail {
+			return name, nil
+		}
+		sc.Name = name
+		sc.Email = activeEmail
+		sc.RefreshFP = activeFP
+		sc.RawJSON = string(raw.Blob)
+		sc.TokenExpiry = activeExpiry
+		sc.SavedAt = time.Now().UTC()
+		if err := writeStoredCred(dir, name, sc); err != nil {
+			return "", fmt.Errorf("failed to sync active profile %q before switching: %w", name, err)
+		}
+		return name, nil
+	}
+
+	backupPath := filepath.Join(dir, ".last-unsaved.bak")
+	if err := writePrivateAtomic(backupPath, raw.Blob); err != nil {
+		return "", fmt.Errorf("failed to back up unsaved active credential before switching: %w", err)
+	}
+	return "", nil
 }
 
 func List() ([]AccountInfo, error) {
@@ -275,6 +345,7 @@ func List() ([]AccountInfo, error) {
 		activeFP = cur.RefreshFP
 	}
 
+	var creds []StoredCred
 	var list []AccountInfo
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
@@ -293,29 +364,21 @@ func List() ([]AccountInfo, error) {
 		if err := json.Unmarshal(data, &sc); err != nil {
 			continue
 		}
-		email, expiry, fp := sc.Email, sc.TokenExpiry, sc.RefreshFP
-		if email == "" || expiry == "" || fp == "" {
-			e2, exp2, fp2 := extractMeta(sc.RawJSON)
-			if email == "" {
-				email = e2
-			}
-			if expiry == "" {
-				expiry = exp2
-			}
-			if fp == "" {
-				fp = fp2
-			}
-		}
+		email, expiry, fp := storedMeta(sc)
 		sc.Email = email
 		sc.RefreshFP = fp
+		creds = append(creds, sc)
 		list = append(list, AccountInfo{
 			Name:        name,
 			Email:       email,
 			RefreshFP:   fp,
-			Active:      matchesActive(sc, activeEmail, activeFP),
 			TokenExpiry: expiry,
 			SavedAt:     sc.SavedAt.Format("2006-01-02 15:04"),
 		})
+	}
+
+	if idx := matchActiveIndex(creds, activeEmail, activeFP); idx >= 0 {
+		list[idx].Active = true
 	}
 
 	sort.Slice(list, func(i, j int) bool {
@@ -371,8 +434,12 @@ func Use(name string) (*AccountInfo, error) {
 		return nil, err
 	}
 
-	// Preserve refreshed token of whichever profile was active before switching.
-	if synced := syncActiveProfile(); synced == name {
+	// Preserve refreshed/rotated token of whichever profile was active before switching.
+	synced, syncErr := syncActiveProfile()
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	if synced == name {
 		if reloaded, rerr := loadStoredCred(path); rerr == nil {
 			sc = reloaded
 		}

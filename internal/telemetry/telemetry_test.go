@@ -193,3 +193,47 @@ func TestUserInputDoesNotPolluteDuration(t *testing.T) {
 		t.Fatalf("expected untimed step before USER_INPUT, got dur=%d tps=%.1f timedOut=%d", st.LastDurMs, st.LastTPS, st.SessTimedOut)
 	}
 }
+
+func TestEstimatedCostIndicator(t *testing.T) {
+	in, st := sampleInputs()
+	cfg := defaultConfig()
+
+	in.Cost.Estimated = false
+	outReal := renderStatusLine(in, st, 122, cfg)
+	if !strings.Contains(outReal, "$0.42") || strings.Contains(outReal, "~$0.42") {
+		t.Fatalf("expected exact cost $0.42 without ~ prefix, got: %q", outReal)
+	}
+
+	in.Cost.Estimated = true
+	outEst := renderStatusLine(in, st, 122, cfg)
+	if !strings.Contains(outEst, "~$0.42") {
+		t.Fatalf("expected estimated cost ~$0.42, got: %q", outEst)
+	}
+}
+
+func TestUntimedStepDoesNotMixWithPriorTimedCall(t *testing.T) {
+	dir := t.TempDir()
+	tr := filepath.Join(dir, "transcript.jsonl")
+	content := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T23:00:00Z","input_tokens":500,"cache_read_tokens":1000,"output_tokens":1000,"tool_calls":[{"name":"read_file"}]}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-11-19T23:00:10Z"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T23:00:12Z","input_tokens":600,"cache_read_tokens":1000,"output_tokens":50}`,
+		`{"step_index":4,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-19T23:05:00Z"}`,
+	}, "\n")
+	if err := os.WriteFile(tr, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := ConvState{ConversationID: "test", LastLoggedStep: -1}
+	flushUnloggedSteps(dir, &st, tr, "gemini-4-neon-high", 0, false)
+
+	if st.LastTimedOut != 1000 || st.LastOut != 50 || st.LastDurMs != 10000 {
+		t.Fatalf("unexpected state after timed+untimed steps: %+v", st)
+	}
+	var in StatusLineInput
+	in.Model.DisplayName = "Gemini 4 Neon (High)"
+	out := renderStatusLine(in, st, 122, defaultConfig())
+	if !strings.Contains(out, "(1.0k/10.0s)") {
+		t.Fatalf("statusline mixed untimed token count with prior timed call: %q", out)
+	}
+}

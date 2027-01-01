@@ -1,6 +1,8 @@
 package fsutil
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -16,6 +18,28 @@ func TestValidateStrictID(t *testing.T) {
 	for _, id := range invalid {
 		if err := ValidateStrictID(id); err == nil {
 			t.Fatalf("expected invalid id %q to fail", id)
+		}
+	}
+}
+
+func TestValidateSafeArg(t *testing.T) {
+	valid := []string{"", "anthropic/claude-opus-5-5", "sess-123_abc", "high", "openai-codex/gpt-6.2-sol"}
+	for _, v := range valid {
+		if err := ValidateSafeArg(v); err != nil {
+			t.Fatalf("expected valid arg %q, got err: %v", v, err)
+		}
+	}
+	invalid := []string{
+		"--dangerously-skip-permissions",
+		"-r",
+		"-",
+		"foo bar",
+		"foo;bar",
+		"$(whoami)",
+	}
+	for _, v := range invalid {
+		if err := ValidateSafeArg(v); err == nil {
+			t.Fatalf("expected invalid arg %q to fail", v)
 		}
 	}
 }
@@ -41,11 +65,17 @@ func TestKernelLockMutualExclusionAndRelease(t *testing.T) {
 
 func TestWriteAndReadSharedAtomic(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "data.json")
+	if _, err := ReadFileShared(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadFileShared missing = %v, want os.ErrNotExist", err)
+	}
 	if err := WriteBytesAtomic(p, []byte(`{"v":1}`)); err != nil {
 		t.Fatalf("WriteBytesAtomic failed: %v", err)
 	}
+	if err := WriteBytesAtomic(p, []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("WriteBytesAtomic overwrite failed: %v", err)
+	}
 	got, err := ReadFileShared(p)
-	if err != nil || string(got) != `{"v":1}` {
+	if err != nil || string(got) != `{"v":2}` {
 		t.Fatalf("ReadFileShared = %q, err=%v", string(got), err)
 	}
 }

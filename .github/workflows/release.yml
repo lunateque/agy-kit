@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (leave empty for dry-run build artifact)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target ref and version metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            publish="true"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            publish="true"
+            # If the tag already exists, check out that exact commit so binaries match the tag.
+            if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              git checkout --detach "refs/tags/${tag}"
+            fi
+          else
+            tag="dev"
+            publish="false"
+          fi
+          version="${tag#v}"
+          commit="$(git rev-parse --short=12 HEAD)"
+          target_sha="$(git rev-parse HEAD)"
+          date="$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)"
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "target_sha=${target_sha}"
+            echo "date=${date}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify tests and vet
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build release archives
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          DATE: ${{ steps.meta.outputs.date }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          stage_root="$(mktemp -d)"
+          trap 'rm -rf "$stage_root"' EXIT
+
+          ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}"
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            stage="${stage_root}/${goos}_${goarch}"
+            mkdir -p "$stage"
+
+            bin="agy-kit"
+            if [ "$goos" = "windows" ]; then
+              bin="agy-kit.exe"
+            fi
+
+            echo "==> Building ${goos}/${goarch}"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "$ldflags" -o "${stage}/${bin}" ./cmd/agy-kit
+
+            if [ "$goos" = "linux" ] && [ "$goarch" = "amd64" ]; then
+              "${stage}/${bin}" --version
+            fi
+
+            cp README.md LICENSE "$stage/"
+            archive="agy-kit_${VERSION}_${goos}_${goarch}"
+
+            if [ "$goos" = "windows" ]; then
+              (cd "$stage" && zip -q "${OLDPWD}/dist/${archive}.zip" "$bin" README.md LICENSE)
+            else
+              tar -czf "dist/${archive}.tar.gz" -C "$stage" "$bin" README.md LICENSE
+            fi
+          done
+
+          (cd dist && LC_ALL=C sha256sum agy-kit_*.tar.gz agy-kit_*.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload dry-run artifacts
+        if: steps.meta.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-kit-dist
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; refusing to overwrite published archives." >&2
+            exit 1
+          fi
+
+          args=(
+            release create "$TAG"
+            dist/agy-kit_*
+            dist/SHA256SUMS.txt
+            --title "$TAG"
+            --generate-notes
+          )
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            args+=(--target "$TARGET_SHA")
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

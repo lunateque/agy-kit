@@ -102,9 +102,9 @@ func killTreeFallback(pid int) {
 	_ = c.Run()
 }
 
-// StartTracked starts cmd inside a Job Object with KILL_ON_JOB_CLOSE.
-// If job assignment fails, falls back to taskkill /T /F on cancel/close so
-// child process trees never survive timeout or shutdown.
+// StartTracked starts cmd and assigns it to a Job Object with KILL_ON_JOB_CLOSE
+// for best-effort process-tree cleanup. If job assignment fails, falls back to
+// taskkill /T /F on cancel/close.
 func StartTracked(cmd *exec.Cmd) (*Handle, error) {
 	jobH, _, err := procCreateJobObjectW.Call(0, 0)
 	if jobH == 0 {

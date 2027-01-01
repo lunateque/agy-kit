@@ -3,19 +3,69 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
 
 	"github.com/lunateque/agy-kit/internal/auth"
 	"github.com/lunateque/agy-kit/internal/bridge"
 	"github.com/lunateque/agy-kit/internal/telemetry"
 )
 
-const version = "0.2.0"
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
+func resolveVersionMeta(ver, rev, built string, info *debug.BuildInfo) (string, string, string) {
+	if info != nil {
+		if (ver == "" || ver == "dev") && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			ver = info.Main.Version
+		}
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if (rev == "" || rev == "none") && s.Value != "" {
+					if len(s.Value) > 12 {
+						rev = s.Value[:12]
+					} else {
+						rev = s.Value
+					}
+				}
+			case "vcs.time":
+				if (built == "" || built == "unknown") && s.Value != "" {
+					built = s.Value
+				}
+			}
+		}
+	}
+	return ver, rev, built
+}
+
+func effectiveVersionMeta() (string, string, string) {
+	info, _ := debug.ReadBuildInfo()
+	return resolveVersionMeta(version, commit, date, info)
+}
+
+func formatVersion(ver, rev, built string) string {
+	if rev == "" || rev == "none" {
+		if built == "" || built == "unknown" {
+			return fmt.Sprintf("agy-kit %s", ver)
+		}
+		return fmt.Sprintf("agy-kit %s (built %s)", ver, built)
+	}
+	if built == "" || built == "unknown" {
+		return fmt.Sprintf("agy-kit %s (commit %s)", ver, rev)
+	}
+	return fmt.Sprintf("agy-kit %s (commit %s, built %s)", ver, rev, built)
+}
 
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(1)
 	}
+
+	ver, rev, built := effectiveVersionMeta()
 
 	var code int
 	switch os.Args[1] {
@@ -26,11 +76,11 @@ func main() {
 	case "stats":
 		code = telemetry.Run(append([]string{"stats"}, os.Args[2:]...))
 	case "bridge":
-		code = bridge.Run()
+		code = bridge.Run(ver)
 	case "auth":
 		code = auth.Run(os.Args[2:])
 	case "version", "--version", "-v":
-		fmt.Println("agy-kit", version)
+		fmt.Println(formatVersion(ver, rev, built))
 		code = 0
 	case "help", "--help", "-h":
 		usage()

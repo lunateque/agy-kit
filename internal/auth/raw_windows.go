@@ -15,10 +15,34 @@ var (
 )
 
 const (
-	enableProcessedInput = 0x0001
-	enableLineInput      = 0x0002
-	enableEchoInput      = 0x0004
+	enableProcessedInput            = 0x0001
+	enableLineInput                 = 0x0002
+	enableEchoInput                 = 0x0004
+	enableVirtualTerminalInput      = 0x0200
+	enableVirtualTerminalProcessing = 0x0004
 )
+
+// prepareMenuOutput enables ANSI escape sequence processing on Windows consoles
+// (e.g. legacy conhost) and returns a restore function.
+func prepareMenuOutput() func() {
+	h := os.Stdout.Fd()
+	var oldMode uint32
+	r, _, _ := procGetConsoleMode.Call(h, uintptr(unsafe.Pointer(&oldMode)))
+	if r == 0 {
+		return func() {}
+	}
+	newMode := oldMode | enableVirtualTerminalProcessing
+	if newMode == oldMode {
+		return func() {}
+	}
+	r2, _, _ := procSetConsoleMode.Call(h, uintptr(newMode))
+	if r2 == 0 {
+		return func() {}
+	}
+	return func() {
+		_, _, _ = procSetConsoleMode.Call(h, uintptr(oldMode))
+	}
+}
 
 // readSingleKey reads one keypress from stdin in raw console mode (Windows).
 // Returns: "up", "down", "enter", "esc", or the ASCII lowercase character.
@@ -27,8 +51,12 @@ func readSingleKey() (string, error) {
 	var oldMode uint32
 	r, _, _ := procGetConsoleMode.Call(h, uintptr(unsafe.Pointer(&oldMode)))
 	if r != 0 {
-		newMode := (oldMode &^ (enableLineInput | enableEchoInput)) | enableProcessedInput
-		_, _, _ = procSetConsoleMode.Call(h, uintptr(newMode))
+		// Disable processed input too so Ctrl+C arrives as 0x03 and defer always restores console mode.
+		baseMode := oldMode &^ (enableLineInput | enableEchoInput | enableProcessedInput)
+		vtMode := baseMode | enableVirtualTerminalInput
+		if r2, _, _ := procSetConsoleMode.Call(h, uintptr(vtMode)); r2 == 0 {
+			_, _, _ = procSetConsoleMode.Call(h, uintptr(baseMode))
+		}
 		defer procSetConsoleMode.Call(h, uintptr(oldMode))
 	}
 
@@ -37,26 +65,5 @@ func readSingleKey() (string, error) {
 	if err != nil || n == 0 {
 		return "", err
 	}
-	b := buf[0]
-	if b == 0x1b {
-		if n >= 3 && buf[1] == '[' {
-			switch buf[2] {
-			case 'A':
-				return "up", nil
-			case 'B':
-				return "down", nil
-			}
-		}
-		return "esc", nil
-	}
-	if b == '\r' || b == '\n' {
-		return "enter", nil
-	}
-	if b == 0x03 {
-		return "esc", nil
-	}
-	if b >= 'A' && b <= 'Z' {
-		b += 'a' - 'A'
-	}
-	return string([]byte{b}), nil
+	return parseKeyBytes(buf[:n]), nil
 }

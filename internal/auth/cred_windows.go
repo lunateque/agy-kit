@@ -5,6 +5,8 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -19,6 +21,7 @@ var (
 const (
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2
+	errWinNotFound          = syscall.Errno(1168) // ERROR_NOT_FOUND
 )
 
 func liveCredBackendName() string {
@@ -71,7 +74,11 @@ func readSysCredential(target string) (*RawCredential, error) {
 		0,
 		uintptr(unsafe.Pointer(&pCred)),
 	)
+	runtime.KeepAlive(targetPtr)
 	if r1 == 0 {
+		if errors.Is(errSys, errWinNotFound) {
+			return nil, fmt.Errorf("CredReadW(%s) not found: %w", target, os.ErrNotExist)
+		}
 		return nil, fmt.Errorf("CredReadW(%s) failed: %w", target, errSys)
 	}
 	defer procCredFree.Call(uintptr(unsafe.Pointer(pCred)))
@@ -148,6 +155,9 @@ func writeSysCredential(raw *RawCredential) error {
 	}
 
 	r1, _, errSys := procCredWriteW.Call(uintptr(unsafe.Pointer(&c)), 0)
+	runtime.KeepAlive(targetPtr)
+	runtime.KeepAlive(userPtr)
+	runtime.KeepAlive(raw.Blob)
 	if r1 == 0 {
 		return fmt.Errorf("CredWriteW(%s) failed: %w", raw.Target, errSys)
 	}

@@ -284,6 +284,13 @@ func TestOverwriteDuplicateProfileName(t *testing.T) {
 	if len(list) != 1 || list[0].Name != "main" || list[0].Email != "new@example.com" || !list[0].Active {
 		t.Fatalf("expected single overwritten main profile, got %+v", list)
 	}
+	bak, err := os.ReadFile(filepath.Join(env.authDir, ".last-unsaved.bak"))
+	if err != nil {
+		t.Fatalf("expected displaced profile backup in .last-unsaved.bak: %v", err)
+	}
+	if !bytes.Equal(bak, v1) {
+		t.Fatalf("displaced profile backup mismatch:\ngot:  %s\nwant: %s", bak, v1)
+	}
 }
 
 func TestMissingAndInvalidProfilesAndPayloads(t *testing.T) {
@@ -438,5 +445,140 @@ func TestRunCLISubcommands(t *testing.T) {
 	}
 	if code := Run([]string{"rm", "one"}); code != 0 {
 		t.Fatalf("Run(rm one) = %d, want 0", code)
+	}
+}
+
+func TestParseKeyBytes(t *testing.T) {
+	cases := []struct {
+		in   []byte
+		want string
+	}{
+		{nil, ""},
+		{[]byte{0x1b, '[', 'A'}, "up"},
+		{[]byte{0x1b, '[', 'B'}, "down"},
+		{[]byte{0x1b, 'O', 'A'}, "up"},
+		{[]byte{0x1b, 'O', 'B'}, "down"},
+		{[]byte{0x1b}, "esc"},
+		{[]byte{'\r'}, "enter"},
+		{[]byte{'\n'}, "enter"},
+		{[]byte{0x03}, "esc"},
+		{[]byte{0x04}, "esc"},
+		{[]byte{'Q'}, "q"},
+		{[]byte{'j'}, "j"},
+		{[]byte{'1'}, "1"},
+	}
+	for _, tc := range cases {
+		if got := parseKeyBytes(tc.in); got != tc.want {
+			t.Fatalf("parseKeyBytes(%x) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestWritePrivateAtomicOverwritesExisting(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "nested", "cred.json")
+	if err := writePrivateAtomic(p, []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("first writePrivateAtomic failed: %v", err)
+	}
+	if err := writePrivateAtomic(p, []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("overwrite writePrivateAtomic failed: %v", err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if string(got) != `{"v":2}` {
+		t.Fatalf("got %q, want %q", string(got), `{"v":2}`)
+	}
+}
+
+func TestSyncActiveProfileRotatedRefreshTokenAndUnsavedBackup(t *testing.T) {
+	env := newTestCredEnv(t)
+
+	altRaw := []byte(`{"token":{"access_token":"tok-alt-1","refresh_token":"ref-alt-1","expiry":"2026-11-23T14:00:00Z"},"unified":true,"id_token_email":"alt@example.com"}`)
+	mainRaw := []byte(`{"token":{"access_token":"tok-main-1","refresh_token":"ref-main-1","expiry":"2026-11-23T15:00:00Z"},"unified":true,"id_token_email":"main@example.com"}`)
+	mainRotated := []byte(`{"token":{"access_token":"tok-main-2","refresh_token":"ref-main-rotated","expiry":"2026-12-01T15:00:00Z"},"unified":true,"id_token_email":"main@example.com"}`)
+	unsavedRaw := []byte(`{"token":{"access_token":"tok-unsaved","refresh_token":"ref-unsaved","expiry":"2026-12-02T15:00:00Z"},"unified":true,"id_token_email":"unsaved@example.com"}`)
+
+	env.setLiveBytes(altRaw)
+	if _, err := Save("alt"); err != nil {
+		t.Fatalf("Save(alt) failed: %v", err)
+	}
+	env.setLiveBytes(mainRaw)
+	if _, err := Save("main"); err != nil {
+		t.Fatalf("Save(main) failed: %v", err)
+	}
+
+	// Simulate re-login rotating refresh_token for main@example.com.
+	env.setLiveBytes(mainRotated)
+	if _, err := Use("alt"); err != nil {
+		t.Fatalf("Use(alt) failed: %v", err)
+	}
+	if _, err := Use("main"); err != nil {
+		t.Fatalf("Use(main) failed: %v", err)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, mainRotated) {
+		t.Fatalf("rotated refresh token was lost:\ngot:  %s\nwant: %s", got, mainRotated)
+	}
+
+	// Unsaved active login is backed up to .last-unsaved.bak without polluting List.
+	env.setLiveBytes(unsavedRaw)
+	if _, err := Use("alt"); err != nil {
+		t.Fatalf("Use(alt) over unsaved failed: %v", err)
+	}
+	bak, err := os.ReadFile(filepath.Join(env.authDir, ".last-unsaved.bak"))
+	if err != nil {
+		t.Fatalf("expected .last-unsaved.bak backup, got err: %v", err)
+	}
+	if !bytes.Equal(bak, unsavedRaw) {
+		t.Fatalf("backup mismatch:\ngot:  %s\nwant: %s", bak, unsavedRaw)
+	}
+	list, err := List()
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 profiles in List after backup, got %+v (err=%v)", list, err)
+	}
+
+	// Failed sync write aborts Use without clobbering the live credential.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		env.setLiveBytes(mainRaw)
+		if err := os.Chmod(env.authDir, 0o500); err != nil {
+			t.Fatalf("Chmod(0500) failed: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(env.authDir, 0o700) })
+
+		if _, err := Use("alt"); err == nil {
+			t.Fatal("expected Use(alt) to fail when authDir is read-only and sync write fails")
+		}
+		if got := env.getLiveBytes(); !bytes.Equal(got, mainRaw) {
+			t.Fatalf("failed sync clobbered live credential: got %s", got)
+		}
+		_ = os.Chmod(env.authDir, 0o700)
+	}
+
+	// Corrupt non-empty live payload is backed up before Use overwrites it.
+	corruptLive := []byte("{corrupt-live-json")
+	env.setLiveBytes(corruptLive)
+	if _, err := Use("alt"); err != nil {
+		t.Fatalf("Use(alt) over corrupt live payload failed: %v", err)
+	}
+	bakCorrupt, err := os.ReadFile(filepath.Join(env.authDir, ".last-unsaved.bak"))
+	if err != nil {
+		t.Fatalf("expected backup of corrupt live payload, got err: %v", err)
+	}
+	if !bytes.Equal(bakCorrupt, corruptLive) {
+		t.Fatalf("corrupt backup mismatch: got %q, want %q", bakCorrupt, corruptLive)
+	}
+
+	// Non-ErrNotExist live read error aborts Use without clobbering live credential.
+	origRead := readCredFn
+	t.Cleanup(func() { readCredFn = origRead })
+	readCredFn = func(target string) (*RawCredential, error) {
+		return nil, os.ErrPermission
+	}
+	if _, err := Use("main"); err == nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected Use to fail with os.ErrPermission, got %v", err)
+	}
+	readCredFn = origRead
+	if got := env.getLiveBytes(); !bytes.Equal(got, altRaw) {
+		t.Fatalf("failed live read clobbered live credential: got %s", got)
 	}
 }

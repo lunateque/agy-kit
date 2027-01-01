@@ -65,6 +65,7 @@ type ConvState struct {
 	LastIn          int64   `json:"last_in"`
 	LastCache       int64   `json:"last_cache"`
 	LastOut         int64   `json:"last_out"`
+	LastTimedOut    int64   `json:"last_timed_out,omitempty"`
 	LastTiming      string  `json:"last_timing"`
 	SessReqs        int     `json:"sess_reqs"`
 	SessIn          int64   `json:"sess_in"`
@@ -116,7 +117,7 @@ func configPath() string {
 
 func loadConfig() Config {
 	cfg := defaultConfig()
-	data, err := os.ReadFile(configPath())
+	data, err := fsutil.ReadFileShared(configPath())
 	if err != nil {
 		return cfg
 	}
@@ -141,12 +142,7 @@ func loadConfig() Config {
 
 func saveConfig(cfg Config) error {
 	ensureDirs()
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return os.WriteFile(configPath(), data, 0o644)
+	return fsutil.SaveJSONIndentAtomic(configPath(), cfg)
 }
 
 type RequestRecord struct {
@@ -211,22 +207,6 @@ func ensureDirs() (string, string) {
 	return root, stateDir
 }
 
-func safeID(id string) string {
-	if id == "" {
-		return "default"
-	}
-	var b strings.Builder
-	for _, r := range id {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-		}
-	}
-	if b.Len() == 0 {
-		return "default"
-	}
-	return b.String()
-}
-
 func loadState(path string) ConvState {
 	var st ConvState
 	st.LastLoggedStep = -1
@@ -239,40 +219,6 @@ func loadState(path string) ConvState {
 }
 
 const maxStepDurMs = 300_000
-
-func saveJSONAtomic(path string, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".agy-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-
-	// On Windows, os.Rename can transiently fail with ERROR_ACCESS_DENIED while
-	// the statusline process is reading the target file; retry briefly with backoff.
-	var renameErr error
-	for attempt := 0; attempt < 8; attempt++ {
-		if renameErr = os.Rename(tmp, path); renameErr == nil {
-			return nil
-		}
-		time.Sleep(time.Duration(5*(attempt+1)) * time.Millisecond)
-	}
-	_ = os.Remove(tmp)
-	return renameErr
-}
 
 // withConvLock serializes concurrent hook invocations (e.g. post-invocation + stop)
 // for the same conversation using an OS kernel file lock (LockFileEx / flock).
@@ -384,7 +330,7 @@ func flushUnloggedSteps(root string, st *ConvState, transcriptPath string, model
 
 		if isLiveEnd && isLatestStep && startMatchesStep && nowMs > st.StartMs && (nowMs-st.StartMs) <= maxStepDurMs {
 			durMs = nowMs - st.StartMs
-			timing = "exact"
+			timing = "hook_wall"
 		} else {
 			if startMatchesStep && s.StepIndex >= st.InitialNumSteps {
 				pStart = st.StartMs
@@ -471,6 +417,7 @@ func flushUnloggedSteps(root string, st *ConvState, transcriptPath string, model
 			}
 			st.LastDurMs = durMs
 			st.LastTPS = tps
+			st.LastTimedOut = outTok
 			st.LastTiming = timing
 			st.SessTimedOut += outTok
 			st.SessDurMs += durMs
@@ -496,8 +443,8 @@ func runHook(kind string) {
 	if convID == "" {
 		convID = "default"
 	}
-	stPath := filepath.Join(stateDir, safeID(convID)+".json")
-	lockPath := filepath.Join(stateDir, safeID(convID)+".lock")
+	stPath := filepath.Join(stateDir, fsutil.SafeID(convID)+".json")
+	lockPath := filepath.Join(stateDir, fsutil.SafeID(convID)+".lock")
 
 	withConvLock(lockPath, func() {
 		st := loadState(stPath)
@@ -519,8 +466,8 @@ func runHook(kind string) {
 			st.StartMs = nowMs
 			st.InitialNumSteps = in.InitialNumSteps
 			st.UpdatedMs = nowMs
-			_ = saveJSONAtomic(stPath, st)
-			_ = saveJSONAtomic(filepath.Join(root, "latest.json"), st)
+			_ = fsutil.SaveJSONAtomic(stPath, st)
+			_ = fsutil.SaveJSONAtomic(filepath.Join(root, "latest.json"), st)
 
 		case "post-invocation", "stop":
 			if in.ModelName != "" && in.ModelName != "auto" {
@@ -528,8 +475,8 @@ func runHook(kind string) {
 			}
 			flushUnloggedSteps(root, &st, in.TranscriptPath, st.Model, nowMs, true)
 			st.StartMs = 0
-			_ = saveJSONAtomic(stPath, st)
-			_ = saveJSONAtomic(filepath.Join(root, "latest.json"), st)
+			_ = fsutil.SaveJSONAtomic(stPath, st)
+			_ = fsutil.SaveJSONAtomic(filepath.Join(root, "latest.json"), st)
 		}
 	})
 	fmt.Print("{}")
@@ -967,6 +914,10 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 		hasCall := st.LastTPS > 0
 		hasAvg := avgTPS > 0
 		durSec := float64(st.LastDurMs) / 1000.0
+		lastTimedOut := st.LastTimedOut
+		if lastTimedOut <= 0 {
+			lastTimedOut = st.LastOut
+		}
 
 		switch cfg.TPS {
 		case "avg":
@@ -989,7 +940,7 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 				switch tier {
 				case 0:
 					return fmt.Sprintf("%scall:%s %s%.0f t/s%s %s(%s/%.1fs)%s %s· avg%s %s%.0f%s",
-						cDim, cReset, cCol, st.LastTPS, cReset, cDim, fmtTokens(st.LastOut), durSec, cReset,
+						cDim, cReset, cCol, st.LastTPS, cReset, cDim, fmtTokens(lastTimedOut), durSec, cReset,
 						cDim, cReset, aCol, avgTPS, cReset)
 				case 1:
 					return fmt.Sprintf("%scall:%s %s%.0f%s%s/%s%s%.0f t/s%s",
@@ -1004,7 +955,7 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 				switch tier {
 				case 0:
 					return fmt.Sprintf("%scall:%s %s%.0f t/s%s %s(%s/%.1fs)%s",
-						cDim, cReset, cCol, st.LastTPS, cReset, cDim, fmtTokens(st.LastOut), durSec, cReset)
+						cDim, cReset, cCol, st.LastTPS, cReset, cDim, fmtTokens(lastTimedOut), durSec, cReset)
 				case 1:
 					return fmt.Sprintf("%scall:%s %s%.0f t/s%s", cDim, cReset, cCol, st.LastTPS, cReset)
 				default:
@@ -1024,7 +975,7 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 			switch tier {
 			case 0:
 				return fmt.Sprintf("%scall:%s %s%.0f t/s%s %s(%s/%.1fs)%s",
-					cDim, cReset, cCol, st.LastTPS, cReset, cDim, fmtTokens(st.LastOut), durSec, cReset)
+					cDim, cReset, cCol, st.LastTPS, cReset, cDim, fmtTokens(lastTimedOut), durSec, cReset)
 			case 1:
 				return fmt.Sprintf("%scall:%s %s%.0f t/s%s", cDim, cReset, cCol, st.LastTPS, cReset)
 			default:
@@ -1077,14 +1028,22 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 		} else if tpsSeg != "" {
 			parts = append(parts, tpsSeg)
 		} else if cacheSeg != "" {
-			parts = append(parts, fmt.Sprintf("%scall:%s %s", cDim, cReset, cacheSeg))
+			if cfg.Cache == "avg" || cfg.Cache == "both" {
+				parts = append(parts, cacheSeg)
+			} else {
+				parts = append(parts, fmt.Sprintf("%scall:%s %s", cDim, cReset, cacheSeg))
+			}
 		} else if in.ContextWindow.TotalOutputTokens > 0 && tier < 2 {
 			parts = append(parts, fmt.Sprintf("%sout %s%s", cDim, fmtTokens(in.ContextWindow.TotalOutputTokens), cReset))
 		}
 
 		if cfg.ShowCost {
 			if in.Cost.TotalUSD > 0 {
-				parts = append(parts, fmt.Sprintf("%s$%.2f%s", cPurple, in.Cost.TotalUSD, cReset))
+				if in.Cost.Estimated {
+					parts = append(parts, fmt.Sprintf("%s~$%.2f%s", cPurple, in.Cost.TotalUSD, cReset))
+				} else {
+					parts = append(parts, fmt.Sprintf("%s$%.2f%s", cPurple, in.Cost.TotalUSD, cReset))
+				}
 			} else if st.SessReqs > 0 && tier == 0 {
 				parts = append(parts, fmt.Sprintf("%ssess: %dc · %s out%s", cDim, st.SessReqs, fmtTokens(st.SessOut), cReset))
 			}
@@ -1098,7 +1057,7 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 		quotas = collectQuotas(in, modelName, cfg.QuotaFilter)
 	}
 
-	// 1. No quotas or strict single-line mode
+	// 1. No quotas
 	if len(quotas) == 0 {
 		for tier := 0; tier <= 2; tier++ {
 			line := buildCore(tier)
@@ -1108,6 +1067,7 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 		}
 	}
 
+	// 2. Strict single-line mode
 	if cfg.MaxLines == 1 {
 		for tier := 0; tier <= 2; tier++ {
 			core := buildCore(tier)
@@ -1166,7 +1126,7 @@ func runStatusLine() {
 	}
 	if convID != "" {
 		// Never fall back to another session's latest.json when we know this session's ID.
-		st = loadState(filepath.Join(stateDir, safeID(convID)+".json"))
+		st = loadState(filepath.Join(stateDir, fsutil.SafeID(convID)+".json"))
 	} else {
 		st = loadState(filepath.Join(root, "latest.json"))
 	}
@@ -1202,7 +1162,7 @@ func runConfig(args []string) int {
 
 	case "set":
 		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: agy-telemetry config set <tps|cache|show_quota|show_cost|max_lines> <value>")
+			fmt.Fprintln(os.Stderr, "usage: agy-kit telemetry config set <tps|cache|show_quota|quota_filter|show_cost|max_lines> <value>")
 			return 1
 		}
 		cfg := loadConfig()
@@ -1254,7 +1214,7 @@ func runConfig(args []string) int {
 		fmt.Printf("Updated %s = %s in %s\n", key, val, configPath())
 
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agy-telemetry config [show | init [--force] | set <key> <value>]")
+		fmt.Fprintln(os.Stderr, "usage: agy-kit telemetry config [show | init [--force] | set <key> <value>]")
 		return 1
 	}
 	return 0

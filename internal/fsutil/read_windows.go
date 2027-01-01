@@ -13,7 +13,7 @@ import (
 func ReadFileShared(path string) ([]byte, error) {
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	h, err := syscall.CreateFile(
 		p,
@@ -25,7 +25,7 @@ func ReadFileShared(path string) ([]byte, error) {
 		0,
 	)
 	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	f := os.NewFile(uintptr(h), path)
 	defer f.Close()

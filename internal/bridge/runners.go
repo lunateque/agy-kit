@@ -41,10 +41,11 @@ type AgentSpec struct {
 }
 
 type UsageStats struct {
-	InputTokens     int64   `json:"input_tokens,omitempty"`
-	CacheReadTokens int64   `json:"cache_read_tokens,omitempty"`
-	OutputTokens    int64   `json:"output_tokens,omitempty"`
-	CostUSD         float64 `json:"cost_usd,omitempty"`
+	InputTokens      int64   `json:"input_tokens,omitempty"`
+	CacheReadTokens  int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64   `json:"cache_write_tokens,omitempty"`
+	OutputTokens     int64   `json:"output_tokens,omitempty"`
+	CostUSD          float64 `json:"cost_usd,omitempty"`
 }
 
 type AgentResult struct {
@@ -56,6 +57,22 @@ type AgentResult struct {
 	DurationMs int64      `json:"duration_ms"`
 	Usage      UsageStats `json:"usage,omitempty"`
 	Error      string     `json:"error,omitempty"`
+
+	blockedProvider string
+	blockedModel    string
+}
+
+func checkBlockedResult(res *AgentResult) error {
+	if res == nil {
+		return nil
+	}
+	if res.blockedProvider != "" || res.blockedModel != "" {
+		return fmt.Errorf("blocked response from %s/%s (Google consumer OAuth is prohibited via external harness)", res.blockedProvider, res.blockedModel)
+	}
+	if guard.IsBlockedGoogleProviderModel(res.Provider, res.Model) {
+		return fmt.Errorf("blocked response from %s/%s (Google consumer OAuth is prohibited via external harness)", res.Provider, res.Model)
+	}
+	return nil
 }
 
 func validateSpec(spec *AgentSpec) error {
@@ -84,10 +101,13 @@ func validateSpec(spec *AgentSpec) error {
 		return fmt.Errorf("invalid thinking: %w", err)
 	}
 	if spec.Backend == "omp" && spec.Model == "" {
-		return errors.New("model is required for omp backend (e.g. 'anthropic/claude-opus-5-5', 'openai-codex/gpt-6.2-sol', 'local-aigw/qwen3.8-flash-next') so omp never silently falls back to a blocked default provider")
+		return errors.New("model is required for omp backend (e.g. 'anthropic/claude-opus-5-5', 'openai-codex/gpt-6.2-sol', 'local-aigw/qwen3.8-flash-next') so omp cannot fall back to a blocked default provider")
 	}
 	if guard.IsBlockedGoogleModel(spec.Model) {
 		return fmt.Errorf("refusing to invoke %q through external harness (Google consumer ToS ban risk)", spec.Model)
+	}
+	if spec.Backend == "omp" && !strings.Contains(spec.Model, "/") {
+		return fmt.Errorf("omp model %q must include explicit provider prefix (provider/model)", spec.Model)
 	}
 
 	if spec.TimeoutSec <= 0 {
@@ -131,7 +151,6 @@ func buildCommand(ctx context.Context, spec AgentSpec) (*exec.Cmd, error) {
 			args = append(args, "--tools", "read,grep,glob", "--no-extensions")
 		}
 
-
 	case "claude":
 		bin = "claude"
 		args = append(args, "-p", "--output-format", "json")
@@ -139,14 +158,13 @@ func buildCommand(ctx context.Context, spec AgentSpec) (*exec.Cmd, error) {
 			args = append(args, "--model", spec.Model)
 		}
 		if spec.SessionID != "" {
-			args = append(args, "--resume", spec.SessionID)
+			args = append(args, "--resume="+spec.SessionID)
 		}
 		if spec.NoTools {
 			args = append(args, "--tools", "")
 		} else if spec.ReadOnly {
 			args = append(args, "--permission-mode", "plan")
 		}
-
 
 	default:
 		return nil, fmt.Errorf("unsupported backend %q", spec.Backend)
@@ -218,9 +236,9 @@ func executeAgent(ctx context.Context, spec AgentSpec) (*AgentResult, error) {
 		res.DurationMs = elapsed
 	}
 
-	// Post-run ToS audit: reject if resumed session or alias resolved to a blocked Google provider.
-	if guard.IsBlockedGoogleModel(res.Provider) || guard.IsBlockedGoogleModel(res.Model) {
-		return nil, fmt.Errorf("blocked response from %s/%s (Google consumer OAuth is prohibited via external harness)", res.Provider, res.Model)
+	// Post-run ToS audit: evaluate every observed assistant provider/model pair.
+	if err := checkBlockedResult(res); err != nil {
+		return nil, err
 	}
 
 	if runCtx.Err() == context.DeadlineExceeded {
@@ -288,10 +306,11 @@ type ompEvent struct {
 			Text string `json:"text"`
 		} `json:"content"`
 		Usage struct {
-			Input     int64 `json:"input"`
-			Output    int64 `json:"output"`
-			CacheRead int64 `json:"cacheRead"`
-			Cost      struct {
+			Input      int64 `json:"input"`
+			Output     int64 `json:"output"`
+			CacheRead  int64 `json:"cacheRead"`
+			CacheWrite int64 `json:"cacheWrite"`
+			Cost       struct {
 				Total float64 `json:"total"`
 			} `json:"cost"`
 		} `json:"usage"`
@@ -330,8 +349,14 @@ func parseOMPOutput(raw []byte) (*AgentResult, error) {
 			if ev.Message.Provider != "" {
 				res.Provider = ev.Message.Provider
 			}
+			if res.blockedProvider == "" && res.blockedModel == "" &&
+				guard.IsBlockedGoogleProviderModel(ev.Message.Provider, ev.Message.Model) {
+				res.blockedProvider = ev.Message.Provider
+				res.blockedModel = ev.Message.Model
+			}
 			res.Usage.InputTokens += ev.Message.Usage.Input
 			res.Usage.CacheReadTokens += ev.Message.Usage.CacheRead
+			res.Usage.CacheWriteTokens += ev.Message.Usage.CacheWrite
 			res.Usage.OutputTokens += ev.Message.Usage.Output
 			res.Usage.CostUSD += ev.Message.Usage.Cost.Total
 			if ev.Message.ErrorMessage != "" {
@@ -370,9 +395,10 @@ type claudeResultJSON struct {
 	DurationMs   int64   `json:"duration_ms"`
 	TotalCostUSD float64 `json:"total_cost_usd"`
 	Usage        struct {
-		InputTokens          int64 `json:"input_tokens"`
-		OutputTokens         int64 `json:"output_tokens"`
-		CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+		InputTokens              int64 `json:"input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 	} `json:"usage"`
 	ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
 }
@@ -407,10 +433,11 @@ func parseClaudeOutput(raw []byte) (*AgentResult, error) {
 		SessionID:  cr.SessionID,
 		DurationMs: cr.DurationMs,
 		Usage: UsageStats{
-			InputTokens:     cr.Usage.InputTokens,
-			CacheReadTokens: cr.Usage.CacheReadInputTokens,
-			OutputTokens:    cr.Usage.OutputTokens,
-			CostUSD:         cr.TotalCostUSD,
+			InputTokens:      cr.Usage.InputTokens,
+			CacheReadTokens:  cr.Usage.CacheReadInputTokens,
+			CacheWriteTokens: cr.Usage.CacheCreationInputTokens,
+			OutputTokens:     cr.Usage.OutputTokens,
+			CostUSD:          cr.TotalCostUSD,
 		},
 	}
 
@@ -428,6 +455,13 @@ func parseClaudeOutput(raw []byte) (*AgentResult, error) {
 			return names[i] < names[j]
 		})
 		res.Model = names[0]
+		for _, m := range names {
+			if guard.IsBlockedGoogleProviderModel("", m) {
+				res.blockedProvider = res.Provider
+				res.blockedModel = m
+				break
+			}
+		}
 	}
 
 	if cr.IsError {
@@ -678,20 +712,20 @@ done:
 	}, nil
 }
 
-func (m *jobManager) cancel(id string) bool {
+func (m *jobManager) cancel(id string) (bool, string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
 	if !ok {
-		m.mu.Unlock()
-		return false
+		return false, "not_found"
 	}
 	if j.status == "running" {
 		j.status = "cancelled"
 		j.errMsg = "cancelled by caller"
 		j.cancel()
+		return true, j.status
 	}
-	m.mu.Unlock()
-	return true
+	return false, j.status
 }
 
 func (m *jobManager) cancelAllAndWait(timeout time.Duration) {

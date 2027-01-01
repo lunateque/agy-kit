@@ -14,7 +14,7 @@ import (
 
 const (
 	serverName     = "agy-bridge"
-	serverVersion  = "0.1.0"
+	defaultVersion = "dev"
 	maxRPCReqBytes = 16 * 1024 * 1024
 )
 
@@ -61,16 +61,21 @@ type mcpToolResult struct {
 type mcpServer struct {
 	mgr        *jobManager
 	out        io.Writer
+	version    string
 	mu         sync.Mutex
 	inflightMu sync.Mutex
 	inflight   map[string]context.CancelFunc
 	wg         sync.WaitGroup
 }
 
-func newMCPServer(mgr *jobManager, out io.Writer) *mcpServer {
+func newMCPServer(mgr *jobManager, out io.Writer, version string) *mcpServer {
+	if strings.TrimSpace(version) == "" {
+		version = defaultVersion
+	}
 	return &mcpServer{
 		mgr:      mgr,
 		out:      out,
+		version:  version,
 		inflight: make(map[string]context.CancelFunc),
 	}
 }
@@ -121,7 +126,7 @@ func agentParamProps() map[string]any {
 		},
 		"model": map[string]any{
 			"type":        "string",
-			"description": "Model identifier. Required for omp (e.g. 'anthropic/claude-opus-5-5', 'openai-codex/gpt-6.2-sol', 'local-aigw/qwen3.8-flash-next'). Optional for claude (e.g. 'opus', 'sonnet'). Google Antigravity/Gemini CLI models are blocked.",
+			"description": "Model identifier. Required for omp in provider/model format (e.g. 'anthropic/claude-opus-5-5', 'openai-codex/gpt-6.2-sol', 'local-aigw/qwen3.8-flash-next'). Optional for claude (e.g. 'opus', 'sonnet'). Google Antigravity/Gemini CLI models and unqualified gemini-* aliases are blocked pre-run; resumed sessions and aliases are also checked post-run.",
 		},
 		"cwd": map[string]any{
 			"type":        "string",
@@ -138,7 +143,7 @@ func agentParamProps() map[string]any {
 		},
 		"read_only": map[string]any{
 			"type":        "boolean",
-			"description": "Restrict agent to read-only inspection (omp: read/grep/find tools; claude: plan permission mode).",
+			"description": "Restrict agent to read-only inspection (omp: read/grep/glob tools; claude: plan permission mode).",
 		},
 		"no_tools": map[string]any{
 			"type":        "boolean",
@@ -215,7 +220,7 @@ func (s *mcpServer) handleLine(ctx context.Context, line []byte) {
 		return
 	}
 
-	// Support JSON-RPC 2.0 batch arrays (required by MCP 2025-03-26).
+	// Dispatch JSON-RPC array items (tools/call items run concurrently; each response is emitted as a line).
 	if trimmed[0] == '[' {
 		var batch []json.RawMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil || len(batch) == 0 {
@@ -255,7 +260,7 @@ func (s *mcpServer) handleSingle(ctx context.Context, raw []byte) {
 			},
 			"serverInfo": map[string]any{
 				"name":    serverName,
-				"version": serverVersion,
+				"version": s.version,
 			},
 		})
 
@@ -373,8 +378,8 @@ func (s *mcpServer) handleToolCall(reqCtx, serverCtx context.Context, id json.Ra
 		}
 		_ = json.Unmarshal(p.Arguments, &args)
 		if args.CancelJobID != "" {
-			ok := s.mgr.cancel(args.CancelJobID)
-			out = map[string]any{"job_id": args.CancelJobID, "cancelled": ok}
+			ok, status := s.mgr.cancel(args.CancelJobID)
+			out = map[string]any{"job_id": args.CancelJobID, "cancelled": ok, "status": status}
 		} else {
 			out = map[string]any{"jobs": s.mgr.list()}
 		}
@@ -405,32 +410,56 @@ func (s *mcpServer) handleToolCall(reqCtx, serverCtx context.Context, id json.Ra
 	})
 }
 
+type readLineResult struct {
+	line []byte
+	err  error
+}
+
 func (s *mcpServer) serve(ctx context.Context, in io.Reader) error {
-	br := bufio.NewReaderSize(in, 64*1024)
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > maxRPCReqBytes {
-			s.replyError(json.RawMessage("null"), -32600, "request exceeds 16MB limit")
+	lines := make(chan readLineResult, 1)
+	go func() {
+		defer close(lines)
+		br := bufio.NewReaderSize(in, 64*1024)
+		for {
+			line, err := br.ReadBytes('\n')
+			select {
+			case lines <- readLineResult{line: line, err: err}:
+			case <-ctx.Done():
+				return
+			}
 			if err != nil {
-				break
+				return
 			}
-			continue
 		}
-		if len(line) > 0 {
-			s.handleLine(ctx, line)
-		}
-		if err != nil {
-			if err != io.EOF {
-				fmt.Fprintf(os.Stderr, "agy-bridge: stdin error: %v\n", err)
-				return err
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case res, ok := <-lines:
+			if !ok {
+				return nil
 			}
-			break
-		}
-		if ctx.Err() != nil {
-			break
+			if len(res.line) > maxRPCReqBytes {
+				s.replyError(json.RawMessage("null"), -32600, "request exceeds 16MB limit")
+				if res.err != nil {
+					return nil
+				}
+				continue
+			}
+			if len(res.line) > 0 {
+				s.handleLine(ctx, res.line)
+			}
+			if res.err != nil {
+				if res.err != io.EOF {
+					fmt.Fprintf(os.Stderr, "agy-bridge: stdin error: %v\n", res.err)
+					return res.err
+				}
+				return nil
+			}
 		}
 	}
-	return nil
 }
 
 func (s *mcpServer) waitInflight() {
