@@ -50,7 +50,7 @@ Usage:
   agy-kit telemetry <hook|statusline|stats|config>   Telemetry hooks, stats, and statusline
   agy-kit statusline                                 Shorthand for 'telemetry statusline'
   agy-kit stats [today|all|last N]                   Shorthand for 'telemetry stats'
-  agy-kit auth <save|list|current|use|swap|reload>   Switch and auto-reload agy Google accounts
+  agy-kit auth <save|list|current|use|swap|menu|rm>  Manage and switch agy OAuth accounts
   agy-kit bridge                                     MCP stdio server (agy -> omp/claude)
   agy-kit version                                    Print version`)
 }

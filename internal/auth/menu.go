@@ -18,11 +18,7 @@ const (
 	aRed    = "\x1b[38;5;203m"
 )
 
-func runMenu(args []string) int {
-	_, opts := parseReloadFlags(args)
-	// In a popup, reload all idle agy panes (the popup itself is not an agy pane).
-	opts.SkipPaneID = ""
-
+func runMenu() int {
 	selected := 0
 	statusMsg := ""
 
@@ -40,10 +36,10 @@ func runMenu(args []string) int {
 			selected = 0
 		}
 
-		// Clear screen + home cursor
+		// Clear screen and move cursor to top-left.
 		fmt.Print("\x1b[2J\x1b[H")
-		fmt.Printf("%s%s  agy-kit auth%s  %s(switch account & reload idle agy panes)%s\n", aBold, aCyan, aReset, aDim, aReset)
-		fmt.Printf("%s  ────────────────────────────────────────────────────────────%s\n", aDim, aReset)
+		fmt.Printf("%s%s  agy-kit auth%s  %s(switch active agy account)%s\n", aBold, aCyan, aReset, aDim, aReset)
+		fmt.Printf("%s  ------------------------------------------------------------%s\n", aDim, aReset)
 
 		if len(accounts) == 0 {
 			fmt.Printf("  %sNo saved accounts yet. Press [a] to save current login.%s\n", aYellow, aReset)
@@ -52,13 +48,13 @@ func runMenu(args []string) int {
 				cursor := "  "
 				nameCol := ""
 				if i == selected {
-					cursor = fmt.Sprintf("%s▸ %s", aCyan, aReset)
+					cursor = fmt.Sprintf("%s> %s", aCyan, aReset)
 					nameCol = aBold + aCyan
 				}
-				badge := fmt.Sprintf("%s○%s", aDim, aReset)
+				badge := fmt.Sprintf("%s-%s", aDim, aReset)
 				activeTag := ""
 				if acc.Active {
-					badge = fmt.Sprintf("%s●%s", aGreen, aReset)
+					badge = fmt.Sprintf("%s*%s", aGreen, aReset)
 					activeTag = fmt.Sprintf(" %s(active)%s", aGreen, aReset)
 				}
 				num := fmt.Sprintf("%s[%d]%s", aDim, i+1, aReset)
@@ -67,10 +63,10 @@ func runMenu(args []string) int {
 			}
 		}
 
-		fmt.Printf("%s  ────────────────────────────────────────────────────────────%s\n", aDim, aReset)
-		fmt.Printf("  %s↑/↓/j/k%s move  ·  %sEnter / 1-9%s switch  ·  %ss%s swap  ·  %sr%s reload\n",
-			aBold, aReset, aBold, aReset, aBold, aReset, aBold, aReset)
-		fmt.Printf("  %sa%s save active login  ·  %sq / Esc%s close\n", aBold, aReset, aBold, aReset)
+		fmt.Printf("%s  ------------------------------------------------------------%s\n", aDim, aReset)
+		fmt.Printf("  %sup/down/j/k%s move  |  %sEnter / 1-9%s switch  |  %ss%s swap\n",
+			aBold, aReset, aBold, aReset, aBold, aReset)
+		fmt.Printf("  %sa%s save active login  |  %sq / Esc%s close\n", aBold, aReset, aBold, aReset)
 
 		if statusMsg != "" {
 			fmt.Printf("\n  %s\n", statusMsg)
@@ -96,29 +92,21 @@ func runMenu(args []string) int {
 			statusMsg = ""
 		case "enter":
 			if len(accounts) > 0 {
-				return applyMenuSwitch(accounts[selected].Name, opts)
+				return applyMenuSwitch(accounts[selected].Name)
 			}
 		case "s":
 			if len(accounts) >= 2 {
-				info, rel, serr := Swap(true, opts)
+				info, serr := Swap()
 				if serr != nil {
 					statusMsg = fmt.Sprintf("%sError:%s %v", aRed, aReset, serr)
 					continue
 				}
-				printPopupResult(info, rel)
+				printMenuResult(info)
 				return 0
 			}
 			statusMsg = fmt.Sprintf("%sNeed at least 2 saved accounts to swap.%s", aYellow, aReset)
-		case "r":
-			rel, rerr := ReloadAgyPanes(opts)
-			if rerr != nil {
-				statusMsg = fmt.Sprintf("%sError:%s %v", aRed, aReset, rerr)
-				continue
-			}
-			printPopupResult(nil, rel)
-			return 0
 		case "a":
-			fmt.Print("\n  Save current wincred login as name (e.g. alt): ")
+			fmt.Printf("\n  Save active login from %s as name (e.g. alt): ", liveCredBackendName())
 			rd := bufio.NewReader(os.Stdin)
 			line, _ := rd.ReadString('\n')
 			name := strings.TrimSpace(line)
@@ -136,39 +124,28 @@ func runMenu(args []string) int {
 			if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
 				idx := int(key[0] - '1')
 				if idx < len(accounts) {
-					return applyMenuSwitch(accounts[idx].Name, opts)
+					return applyMenuSwitch(accounts[idx].Name)
 				}
 			}
 		}
 	}
 }
 
-func applyMenuSwitch(name string, opts ReloadOptions) int {
-	fmt.Printf("\n  %sSwitching to %q and reloading idle agy panes...%s\n", aCyan, name, aReset)
-	info, rel, err := Use(name, true, opts)
+func applyMenuSwitch(name string) int {
+	fmt.Printf("\n  %sSwitching to %q...%s\n", aCyan, name, aReset)
+	info, err := Use(name)
 	if err != nil {
 		fmt.Printf("  %sError:%s %v\n", aRed, aReset, err)
 		time.Sleep(1800 * time.Millisecond)
 		return 1
 	}
-	printPopupResult(info, rel)
+	printMenuResult(info)
 	return 0
 }
 
-func printPopupResult(info *AccountInfo, rel *ReloadResult) {
+func printMenuResult(info *AccountInfo) {
 	if info != nil {
-		fmt.Printf("  %s✓ Active:%s %s (%s)\n", aGreen, aReset, info.Name, info.Email)
+		fmt.Printf("  %sActive:%s %s (%s)\n", aGreen, aReset, info.Name, info.Email)
 	}
-	if rel != nil {
-		if len(rel.Reloaded) > 0 {
-			fmt.Printf("  %s✓ Reloaded:%s %s\n", aGreen, aReset, strings.Join(rel.Reloaded, ", "))
-		}
-		if len(rel.SkippedBusy) > 0 {
-			fmt.Printf("  %s! Busy (not interrupted):%s %s\n", aYellow, aReset, strings.Join(rel.SkippedBusy, ", "))
-		}
-		if len(rel.Failed) > 0 {
-			fmt.Printf("  %s✗ Failed:%s %s\n", aRed, aReset, strings.Join(rel.Failed, "; "))
-		}
-	}
-	time.Sleep(1100 * time.Millisecond)
+	time.Sleep(900 * time.Millisecond)
 }

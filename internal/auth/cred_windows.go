@@ -19,8 +19,11 @@ var (
 const (
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2
-	maxCredBlobSize         = 1 << 20 // 1 MiB safety bound
 )
+
+func liveCredBackendName() string {
+	return "Windows Credential Manager"
+}
 
 type credentialW struct {
 	Flags              uint32
@@ -101,8 +104,8 @@ func writeSysCredential(raw *RawCredential) error {
 	if raw == nil {
 		return errors.New("nil credential")
 	}
-	if len(raw.Blob) > maxCredBlobSize {
-		return fmt.Errorf("credential blob size %d exceeds maximum %d", len(raw.Blob), maxCredBlobSize)
+	if err := validateCredJSON(raw.Blob); err != nil {
+		return err
 	}
 	targetPtr, err := syscall.UTF16PtrFromString(raw.Target)
 	if err != nil {

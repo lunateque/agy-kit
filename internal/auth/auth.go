@@ -1,16 +1,14 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -18,15 +16,10 @@ import (
 	"github.com/lunateque/agy-kit/internal/fsutil"
 )
 
-// Package-level seams for deterministic unit testing.
+// Package-level seams for deterministic testing on platforms without a file backend.
 var (
 	readCredFn  = readSysCredential
 	writeCredFn = writeSysCredential
-	runHerdrFn  = func(args ...string) ([]byte, error) {
-		return exec.Command("herdr", args...).Output()
-	}
-	sleepFn          = time.Sleep
-	compactOverrideFn = readAutoCompactOverride
 )
 
 func baseDir() string {
@@ -43,6 +36,69 @@ func baseDir() string {
 func ensureDir() (string, error) {
 	d := baseDir()
 	return d, os.MkdirAll(d, 0o700)
+}
+
+func validateCredJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("credential payload is empty")
+	}
+	if len(raw) > maxCredBlobSize {
+		return fmt.Errorf("credential payload size %d exceeds maximum %d", len(raw), maxCredBlobSize)
+	}
+	if !json.Valid(trimmed) {
+		return errors.New("credential payload is not valid JSON")
+	}
+	if trimmed[0] != '{' {
+		return errors.New("credential payload must be a JSON object")
+	}
+	return nil
+}
+
+// writePrivateAtomic writes data to path via a 0600 temp file in the same
+// directory, synced before rename so secret material is never world-readable.
+func writePrivateAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".agy-auth-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	var renameErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		time.Sleep(time.Duration(5*(attempt+1)) * time.Millisecond)
+	}
+	return renameErr
 }
 
 func extractMeta(rawJSON string) (email, expiry, refreshFP string) {
@@ -77,7 +133,10 @@ func matchesActive(sc StoredCred, activeEmail, activeFP string) bool {
 func Current() (*AccountInfo, error) {
 	raw, err := readCredFn(TargetGeminiAntigravity)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read %s: %w", TargetGeminiAntigravity, err)
+		return nil, fmt.Errorf("cannot read active credential from %s: %w", liveCredBackendName(), err)
+	}
+	if err := validateCredJSON(raw.Blob); err != nil {
+		return nil, fmt.Errorf("invalid active credential in %s: %w", liveCredBackendName(), err)
 	}
 	email, expiry, fp := extractMeta(string(raw.Blob))
 	return &AccountInfo{
@@ -90,11 +149,12 @@ func Current() (*AccountInfo, error) {
 
 func writeStoredCred(dir, name string, sc StoredCred) error {
 	path := filepath.Join(dir, name+".json")
-	if err := fsutil.SaveJSONIndentAtomic(path, sc); err != nil {
+	data, err := json.MarshalIndent(sc, "", "  ")
+	if err != nil {
 		return err
 	}
-	_ = os.Chmod(path, 0o600)
-	return nil
+	data = append(data, '\n')
+	return writePrivateAtomic(path, data)
 }
 
 func Save(name string) (*AccountInfo, error) {
@@ -102,14 +162,18 @@ func Save(name string) (*AccountInfo, error) {
 	if err := fsutil.ValidateStrictID(name); err != nil {
 		return nil, fmt.Errorf("invalid account name %q: %w", name, err)
 	}
-	dir, err := ensureDir()
-	if err != nil {
-		return nil, err
-	}
 
 	raw, err := readCredFn(TargetGeminiAntigravity)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read current %s from credential store: %w", TargetGeminiAntigravity, err)
+		return nil, fmt.Errorf("cannot read active credential from %s: %w", liveCredBackendName(), err)
+	}
+	if err := validateCredJSON(raw.Blob); err != nil {
+		return nil, fmt.Errorf("invalid active credential in %s: %w", liveCredBackendName(), err)
+	}
+
+	dir, err := ensureDir()
+	if err != nil {
+		return nil, err
 	}
 
 	email, expiry, fp := extractMeta(string(raw.Blob))
@@ -140,21 +204,25 @@ func Save(name string) (*AccountInfo, error) {
 	}, nil
 }
 
-// syncActiveProfile persists any refreshed access_token from the OS credential
+// syncActiveProfile persists any refreshed token from the live credential
 // store back into its matching saved profile before switching away.
-func syncActiveProfile() {
+// Returns the name of the updated profile, if any.
+func syncActiveProfile() string {
 	raw, err := readCredFn(TargetGeminiAntigravity)
 	if err != nil || len(raw.Blob) == 0 {
-		return
+		return ""
+	}
+	if validateCredJSON(raw.Blob) != nil {
+		return ""
 	}
 	activeEmail, activeExpiry, activeFP := extractMeta(string(raw.Blob))
 	if activeEmail == "" && activeFP == "" {
-		return
+		return ""
 	}
 	dir := baseDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return ""
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
@@ -174,7 +242,7 @@ func syncActiveProfile() {
 		}
 		if matchesActive(sc, activeEmail, activeFP) {
 			if sc.RawJSON == string(raw.Blob) && sc.RefreshFP == activeFP && sc.Email == activeEmail {
-				return
+				return ""
 			}
 			sc.Name = name
 			sc.Email = activeEmail
@@ -182,10 +250,13 @@ func syncActiveProfile() {
 			sc.RawJSON = string(raw.Blob)
 			sc.TokenExpiry = activeExpiry
 			sc.SavedAt = time.Now().UTC()
-			_ = writeStoredCred(dir, name, sc)
-			return
+			if err := writeStoredCred(dir, name, sc); err == nil {
+				return name
+			}
+			return ""
 		}
 	}
+	return ""
 }
 
 func List() ([]AccountInfo, error) {
@@ -210,6 +281,9 @@ func List() ([]AccountInfo, error) {
 			continue
 		}
 		name := strings.TrimSuffix(e.Name(), ".json")
+		if fsutil.ValidateStrictID(name) != nil {
+			continue
+		}
 		p := filepath.Join(dir, e.Name())
 		data, err := fsutil.ReadFileShared(p)
 		if err != nil {
@@ -256,28 +330,53 @@ func Remove(name string) error {
 	if err := fsutil.ValidateStrictID(name); err != nil {
 		return fmt.Errorf("invalid account name %q: %w", name, err)
 	}
-	return os.Remove(filepath.Join(baseDir(), name+".json"))
+	dir := baseDir()
+	path := filepath.Join(dir, name+".json")
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("account %q not found in %s: %w", name, dir, err)
+		}
+		return err
+	}
+	return nil
 }
 
-func Use(name string, reload bool, opts ReloadOptions) (*AccountInfo, *ReloadResult, error) {
+func loadStoredCred(path string) (StoredCred, error) {
+	data, err := fsutil.ReadFileShared(path)
+	if err != nil {
+		return StoredCred{}, err
+	}
+	var sc StoredCred
+	if err := json.Unmarshal(data, &sc); err != nil {
+		return StoredCred{}, fmt.Errorf("corrupt account file %s: %w", path, err)
+	}
+	if err := validateCredJSON([]byte(sc.RawJSON)); err != nil {
+		return StoredCred{}, fmt.Errorf("corrupt credential payload in %s: %w", path, err)
+	}
+	return sc, nil
+}
+
+func Use(name string) (*AccountInfo, error) {
 	name = strings.TrimSpace(name)
 	if err := fsutil.ValidateStrictID(name); err != nil {
-		return nil, nil, fmt.Errorf("invalid account name %q: %w", name, err)
+		return nil, fmt.Errorf("invalid account name %q: %w", name, err)
 	}
 	dir := baseDir()
 	path := filepath.Join(dir, name+".json")
-	data, err := fsutil.ReadFileShared(path)
+	sc, err := loadStoredCred(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("account %q not found in %s: %w", name, dir, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("account %q not found in %s: %w", name, dir, err)
+		}
+		return nil, err
 	}
 
-	var sc StoredCred
-	if err := json.Unmarshal(data, &sc); err != nil {
-		return nil, nil, fmt.Errorf("corrupt account file %s: %w", path, err)
+	// Preserve refreshed token of whichever profile was active before switching.
+	if synced := syncActiveProfile(); synced == name {
+		if reloaded, rerr := loadStoredCred(path); rerr == nil {
+			sc = reloaded
+		}
 	}
-
-	// Preserve refreshed access token of whichever profile was active before switching.
-	syncActiveProfile()
 
 	raw := &RawCredential{
 		Target:  sc.Target,
@@ -294,39 +393,29 @@ func Use(name string, reload bool, opts ReloadOptions) (*AccountInfo, *ReloadRes
 	}
 
 	if err := writeCredFn(raw); err != nil {
-		return nil, nil, fmt.Errorf("failed to write %s to credential store: %w", raw.Target, err)
+		return nil, fmt.Errorf("failed to write credential to %s: %w", liveCredBackendName(), err)
 	}
 
 	email, expiry, fp := extractMeta(sc.RawJSON)
 	if email == "" {
 		email = sc.Email
 	}
-	info := &AccountInfo{
+	return &AccountInfo{
 		Name:        name,
 		Email:       email,
 		RefreshFP:   fp,
 		Active:      true,
 		TokenExpiry: expiry,
-	}
-
-	var rel *ReloadResult
-	if reload {
-		rel, err = ReloadAgyPanes(opts)
-		if err != nil {
-			return info, rel, err
-		}
-	}
-
-	return info, rel, nil
+	}, nil
 }
 
-func Swap(reload bool, opts ReloadOptions) (*AccountInfo, *ReloadResult, error) {
+func Swap() (*AccountInfo, error) {
 	accounts, err := List()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(accounts) < 2 {
-		return nil, nil, fmt.Errorf("need at least 2 saved accounts to swap (found %d)", len(accounts))
+		return nil, fmt.Errorf("need at least 2 saved accounts to swap (found %d)", len(accounts))
 	}
 
 	activeIdx := -1
@@ -341,307 +430,7 @@ func Swap(reload bool, opts ReloadOptions) (*AccountInfo, *ReloadResult, error) 
 		nextIdx = (activeIdx + 1) % len(accounts)
 	}
 
-	return Use(accounts[nextIdx].Name, reload, opts)
-}
-
-type herdrPane struct {
-	PaneID        string `json:"pane_id"`
-	Agent         string `json:"agent"`
-	AgentStatus   string `json:"agent_status"`
-	CWD           string `json:"cwd"`
-	TerminalTitle string `json:"terminal_title_stripped"`
-	AgentSession  struct {
-		Agent string `json:"agent"`
-		Kind  string `json:"kind"`
-		Value string `json:"value"`
-	} `json:"agent_session"`
-}
-
-type herdrPaneListResp struct {
-	Result struct {
-		Panes []herdrPane `json:"panes"`
-	} `json:"result"`
-}
-
-func listHerdrPanes() ([]herdrPane, error) {
-	out, err := runHerdrFn("pane", "list")
-	if err != nil {
-		return nil, fmt.Errorf("failed to query herdr: %w", err)
-	}
-	var resp herdrPaneListResp
-	if err := json.Unmarshal(out, &resp); err != nil {
-		return nil, fmt.Errorf("failed to parse herdr pane list: %w", err)
-	}
-	return resp.Result.Panes, nil
-}
-
-var (
-	resumeConvRE      = regexp.MustCompile(`agy\s+--conversation(?:=|\s+)([A-Za-z0-9_-]{8,128})`)
-	compactOverrideRE = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?[kKmM%]?$`)
-)
-
-func buildRelaunchCommand(convID, termTitle, compactOverride string) string {
-	base := "agy -c"
-	if convID != "" {
-		base = "agy --conversation=" + convID
-	}
-	v := strings.TrimSpace(compactOverride)
-	if v == "" || !compactOverrideRE.MatchString(v) {
-		return base
-	}
-	lowerTitle := strings.ToLower(termTitle)
-	if runtime.GOOS == "windows" {
-		if strings.Contains(lowerTitle, "cmd.exe") {
-			return fmt.Sprintf("set AGY_CLI_AUTO_COMPACT_OVERRIDE=%s && %s", v, base)
-		}
-		return fmt.Sprintf("$env:AGY_CLI_AUTO_COMPACT_OVERRIDE='%s'; %s", v, base)
-	}
-	return fmt.Sprintf("AGY_CLI_AUTO_COMPACT_OVERRIDE=%s %s", v, base)
-}
-
-type paneSessionEntry struct {
-	ConvID    string `json:"conv_id"`
-	CWD       string `json:"cwd,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
-}
-
-func paneSessionsPath() string {
-	return filepath.Join(baseDir(), "pane_sessions.json")
-}
-
-func loadPaneSessions() map[string]paneSessionEntry {
-	out := make(map[string]paneSessionEntry)
-	data, err := fsutil.ReadFileShared(paneSessionsPath())
-	if err != nil {
-		return out
-	}
-	_ = json.Unmarshal(data, &out)
-	return out
-}
-
-func savePaneSessions(m map[string]paneSessionEntry) {
-	if _, err := ensureDir(); err != nil {
-		return
-	}
-	_ = fsutil.SaveJSONIndentAtomic(paneSessionsPath(), m)
-}
-
-func normalizeCWD(p string) string {
-	p = strings.TrimSpace(p)
-	p = strings.TrimRight(p, `/\`)
-	return strings.ToLower(p)
-}
-
-// parseLastResumeConvID extracts the last "agy --conversation=<id>" printed by agy on /exit.
-func parseLastResumeConvID(paneText string) string {
-	matches := resumeConvRE.FindAllStringSubmatch(paneText, -1)
-	for i := len(matches) - 1; i >= 0; i-- {
-		if len(matches[i]) >= 2 && fsutil.ValidateStrictID(matches[i][1]) == nil {
-			return matches[i][1]
-		}
-	}
-	return ""
-}
-
-func ReloadAgyPanes(opts ReloadOptions) (*ReloadResult, error) {
-	panes, err := listHerdrPanes()
-	if err != nil {
-		return nil, err
-	}
-
-	timeout := opts.ExitTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-
-	type targetPane struct {
-		paneID    string
-		cwd       string
-		termTitle string
-		convID    string
-	}
-
-	cached := loadPaneSessions()
-	cacheDirty := false
-
-	// Record any live agent_session IDs we observe across all agy panes (even skipped/busy ones).
-	for _, p := range panes {
-		if p.Agent == "agy" && p.AgentSession.Kind == "id" && fsutil.ValidateStrictID(p.AgentSession.Value) == nil {
-			prev := cached[p.PaneID]
-			if prev.ConvID != p.AgentSession.Value || normalizeCWD(prev.CWD) != normalizeCWD(p.CWD) {
-				cached[p.PaneID] = paneSessionEntry{
-					ConvID:    p.AgentSession.Value,
-					CWD:       p.CWD,
-					UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-				}
-				cacheDirty = true
-			}
-		}
-	}
-
-	res := &ReloadResult{}
-	var targets []targetPane
-
-	for _, p := range panes {
-		if p.Agent != "agy" {
-			continue
-		}
-		if opts.SkipPaneID != "" && p.PaneID == opts.SkipPaneID {
-			continue
-		}
-		if p.AgentStatus == "working" && !opts.ForceBusy {
-			res.SkippedBusy = append(res.SkippedBusy, p.PaneID)
-			continue
-		}
-		convID := ""
-		if p.AgentSession.Kind == "id" && fsutil.ValidateStrictID(p.AgentSession.Value) == nil {
-			convID = p.AgentSession.Value
-		} else if prev, ok := cached[p.PaneID]; ok && fsutil.ValidateStrictID(prev.ConvID) == nil {
-			if prev.CWD == "" || p.CWD == "" || normalizeCWD(prev.CWD) == normalizeCWD(p.CWD) {
-				convID = prev.ConvID
-			}
-		}
-		targets = append(targets, targetPane{paneID: p.PaneID, cwd: p.CWD, termTitle: p.TerminalTitle, convID: convID})
-	}
-
-	if len(targets) == 0 {
-		if cacheDirty {
-			savePaneSessions(cached)
-		}
-		return res, nil
-	}
-
-	// Step 1: Ask each target agy session to exit cleanly via /exit.
-	pending := make(map[string]targetPane, len(targets))
-	for _, t := range targets {
-		if _, err := runHerdrFn("pane", "send-text", t.paneID, "/exit"); err != nil {
-			res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", t.paneID, err))
-			continue
-		}
-		if _, err := runHerdrFn("pane", "send-keys", t.paneID, "Enter"); err != nil {
-			res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", t.paneID, err))
-			continue
-		}
-		pending[t.paneID] = t
-	}
-
-	// Step 2: Poll herdr until each pane returns to shell (agent != "agy").
-	// If still running after half the timeout, send double Ctrl+C fallback.
-	deadline := time.Now().Add(timeout)
-	fallbackAt := time.Now().Add(timeout / 2)
-	sentFallback := false
-	exited := make([]targetPane, 0, len(pending))
-
-	for len(pending) > 0 {
-		sleepFn(250 * time.Millisecond)
-		curPanes, err := listHerdrPanes()
-		if err == nil {
-			byID := make(map[string]herdrPane, len(curPanes))
-			for _, cp := range curPanes {
-				byID[cp.PaneID] = cp
-			}
-			for id, t := range pending {
-				cp, ok := byID[id]
-				if !ok || cp.Agent != "agy" {
-					exited = append(exited, t)
-					delete(pending, id)
-				}
-			}
-		}
-		if len(pending) == 0 {
-			break
-		}
-		now := time.Now()
-		if !sentFallback && now.After(fallbackAt) {
-			sentFallback = true
-			for id := range pending {
-				_, _ = runHerdrFn("pane", "send-keys", id, "C-c")
-				sleepFn(150 * time.Millisecond)
-				_, _ = runHerdrFn("pane", "send-keys", id, "C-c")
-			}
-		}
-		if now.After(deadline) {
-			for id := range pending {
-				res.Failed = append(res.Failed, fmt.Sprintf("%s: timed out waiting for agy to exit", id))
-			}
-			break
-		}
-	}
-
-	// Step 3: Read the /exit footer printed by agy ("agy --conversation=<id>"),
-	// persist it in pane_sessions.json, and relaunch the exact same conversation.
-	compactVal := compactOverrideFn()
-	for _, t := range exited {
-		if out, err := runHerdrFn("pane", "read", t.paneID, "--lines", "25"); err == nil {
-			if parsed := parseLastResumeConvID(string(out)); parsed != "" {
-				t.convID = parsed
-			}
-		}
-		if t.convID != "" {
-			cached[t.paneID] = paneSessionEntry{
-				ConvID:    t.convID,
-				CWD:       t.cwd,
-				UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-			}
-			cacheDirty = true
-		}
-
-		cmd := buildRelaunchCommand(t.convID, t.termTitle, compactVal)
-		if _, err := runHerdrFn("pane", "send-text", t.paneID, cmd); err != nil {
-			res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", t.paneID, err))
-			continue
-		}
-		if _, err := runHerdrFn("pane", "send-keys", t.paneID, "Enter"); err != nil {
-			res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", t.paneID, err))
-			continue
-		}
-		res.Reloaded = append(res.Reloaded, t.paneID)
-	}
-
-	if cacheDirty {
-		savePaneSessions(cached)
-	}
-
-	return res, nil
-}
-
-func parseReloadFlags(args []string) (reload bool, opts ReloadOptions) {
-	reload = true
-	opts = ReloadOptions{
-		SkipPaneID: os.Getenv("HERDR_PANE_ID"),
-	}
-	for _, arg := range args {
-		switch {
-		case arg == "--no-reload":
-			reload = false
-		case arg == "--reload":
-			reload = true
-		case arg == "--force":
-			opts.ForceBusy = true
-		case arg == "--all":
-			opts.SkipPaneID = ""
-		case strings.HasPrefix(arg, "--skip="):
-			opts.SkipPaneID = strings.TrimPrefix(arg, "--skip=")
-		}
-	}
-	return reload, opts
-}
-
-func printReloadSummary(rel *ReloadResult) {
-	if rel == nil {
-		return
-	}
-	if len(rel.Reloaded) > 0 {
-		fmt.Printf("Reloaded %d agy pane(s): %s\n", len(rel.Reloaded), strings.Join(rel.Reloaded, ", "))
-	} else {
-		fmt.Println("No idle agy panes needed reload.")
-	}
-	if len(rel.SkippedBusy) > 0 {
-		fmt.Printf("Skipped busy (working) pane(s): %s (pass --force to interrupt)\n", strings.Join(rel.SkippedBusy, ", "))
-	}
-	if len(rel.Failed) > 0 {
-		fmt.Fprintf(os.Stderr, "Failed panes: %s\n", strings.Join(rel.Failed, "; "))
-	}
+	return Use(accounts[nextIdx].Name)
 }
 
 func Run(args []string) int {
@@ -652,7 +441,7 @@ func Run(args []string) int {
 
 	switch args[0] {
 	case "save":
-		if len(args) < 2 {
+		if len(args) != 2 {
 			fmt.Fprintln(os.Stderr, "usage: agy-kit auth save <name>")
 			return 1
 		}
@@ -696,51 +485,34 @@ func Run(args []string) int {
 		fmt.Printf("Active: %s (fp=%s, expires=%s)\n", info.Email, info.RefreshFP, info.TokenExpiry)
 
 	case "use":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: agy-kit auth use <name> [--no-reload] [--force] [--skip=<pane>] [--all]")
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: agy-kit auth use <name>")
 			return 1
 		}
-		reload, opts := parseReloadFlags(args[2:])
-		info, rel, err := Use(args[1], reload, opts)
-		if info != nil {
-			fmt.Printf("Switched to account %q (%s)\n", info.Name, info.Email)
-		}
+		info, err := Use(args[1])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
-		if reload {
-			printReloadSummary(rel)
-		}
+		fmt.Printf("Switched to account %q (%s)\n", info.Name, info.Email)
 
 	case "swap", "next":
-		reload, opts := parseReloadFlags(args[1:])
-		info, rel, err := Swap(reload, opts)
-		if info != nil {
-			fmt.Printf("Swapped to account %q (%s)\n", info.Name, info.Email)
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: agy-kit auth swap")
+			return 1
 		}
+		info, err := Swap()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
-		if reload {
-			printReloadSummary(rel)
-		}
-
-	case "reload":
-		_, opts := parseReloadFlags(args[1:])
-		rel, err := ReloadAgyPanes(opts)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			return 1
-		}
-		printReloadSummary(rel)
+		fmt.Printf("Swapped to account %q (%s)\n", info.Name, info.Email)
 
 	case "menu", "ui", "pick":
-		return runMenu(args[1:])
+		return runMenu()
 
 	case "rm", "remove", "delete":
-		if len(args) < 2 {
+		if len(args) != 2 {
 			fmt.Fprintln(os.Stderr, "usage: agy-kit auth rm <name>")
 			return 1
 		}
@@ -749,6 +521,10 @@ func Run(args []string) int {
 			return 1
 		}
 		fmt.Printf("Removed saved account %q\n", args[1])
+
+	case "help", "--help", "-h":
+		printUsage()
+		return 0
 
 	default:
 		fmt.Fprintln(os.Stderr, "unknown auth command:", args[0])
@@ -760,15 +536,15 @@ func Run(args []string) int {
 }
 
 func printUsage() {
-	fmt.Println(`usage: agy-kit auth <command>
+	fmt.Printf(`usage: agy-kit auth <command>
 
 Commands:
-  save <name>                                    Save active agy OAuth credential under <name>
-  list                                           List saved accounts and highlight active one
-  current                                        Show active account in Windows Credential Manager
-  use <name> [--no-reload] [--force] [--skip=ID] Switch account and relaunch idle agy panes in herdr
-  swap [--no-reload] [--force] [--skip=ID]       Cycle to the next saved account and relaunch agy panes
-  reload [--force] [--skip=ID] [--all]           Relaunch agy panes in herdr preserving exact --conversation IDs
-  menu                                           Interactive popup picker (bind in herdr [[keys.command]])
-  rm <name>                                      Delete a saved account profile`)
+  save <name>   Save active agy OAuth credential under <name>
+  list          List saved accounts and highlight active one
+  current       Show active account from %s
+  use <name>    Switch active account to <name>
+  swap          Cycle to the next saved account
+  menu          Interactive account picker
+  rm <name>     Delete a saved account profile
+`, liveCredBackendName())
 }

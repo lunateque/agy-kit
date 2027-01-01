@@ -1,14 +1,115 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
-func TestExtractMeta(t *testing.T) {
-	raw := `{"token":{"access_token":"ya29.fake","refresh_token":"1//ref-abc","token_type":"Bearer","expiry":"2026-11-23T14:54:24Z"},"id_token_email":"user@example.com"}`
+type testCredEnv struct {
+	t         *testing.T
+	authDir   string
+	tokenFile string
+	winStore  *RawCredential
+}
+
+func newTestCredEnv(t *testing.T) *testCredEnv {
+	t.Helper()
+	authDir := filepath.Join(t.TempDir(), "auth-profiles")
+	tokenFile := filepath.Join(t.TempDir(), "nested", "antigravity-oauth-token-unified")
+	t.Setenv("AGY_AUTH_DIR", authDir)
+	t.Setenv("AGY_TOKEN_FILE", tokenFile)
+
+	env := &testCredEnv{
+		t:         t,
+		authDir:   authDir,
+		tokenFile: tokenFile,
+	}
+
+	if runtime.GOOS == "windows" {
+		origRead, origWrite := readCredFn, writeCredFn
+		t.Cleanup(func() {
+			readCredFn = origRead
+			writeCredFn = origWrite
+		})
+		readCredFn = func(target string) (*RawCredential, error) {
+			if env.winStore == nil {
+				return nil, os.ErrNotExist
+			}
+			cp := *env.winStore
+			cp.Blob = append([]byte(nil), env.winStore.Blob...)
+			return &cp, nil
+		}
+		writeCredFn = func(raw *RawCredential) error {
+			if raw == nil {
+				return errors.New("nil credential")
+			}
+			if err := validateCredJSON(raw.Blob); err != nil {
+				return err
+			}
+			cp := *raw
+			cp.Blob = append([]byte(nil), raw.Blob...)
+			env.winStore = &cp
+			return nil
+		}
+	}
+
+	return env
+}
+
+func (e *testCredEnv) setLiveBytes(raw []byte) {
+	e.t.Helper()
+	if runtime.GOOS == "windows" {
+		e.winStore = &RawCredential{
+			Target:  TargetGeminiAntigravity,
+			User:    "antigravity",
+			Type:    1,
+			Persist: 2,
+			Blob:    append([]byte(nil), raw...),
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(e.tokenFile), 0o700); err != nil {
+		e.t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(e.tokenFile, raw, 0o600); err != nil {
+		e.t.Fatalf("WriteFile failed: %v", err)
+	}
+}
+
+func (e *testCredEnv) getLiveBytes() []byte {
+	e.t.Helper()
+	if runtime.GOOS == "windows" {
+		if e.winStore == nil {
+			e.t.Fatal("expected live credential to exist")
+		}
+		return append([]byte(nil), e.winStore.Blob...)
+	}
+	data, err := os.ReadFile(e.tokenFile)
+	if err != nil {
+		e.t.Fatalf("ReadFile(%s) failed: %v", e.tokenFile, err)
+	}
+	return data
+}
+
+func (e *testCredEnv) removeLive() {
+	e.t.Helper()
+	if runtime.GOOS == "windows" {
+		e.winStore = nil
+		return
+	}
+	if err := os.Remove(e.tokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		e.t.Fatalf("Remove(%s) failed: %v", e.tokenFile, err)
+	}
+}
+
+func TestExtractMetaUnifiedSchema(t *testing.T) {
+	raw := `{"token":{"access_token":"ya29.fake","token_type":"Bearer","refresh_token":"1//ref-abc","expiry":"2026-11-23T14:54:24Z"},"auth_method":"oauth","unified":true,"id_token_email":"user@example.com"}`
 	email, exp, fp := extractMeta(raw)
 	if email != "user@example.com" {
 		t.Fatalf("expected user@example.com, got %q", email)
@@ -21,190 +122,321 @@ func TestExtractMeta(t *testing.T) {
 	}
 }
 
-func TestSaveListUseSwapAndSyncActive(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("AGY_AUTH_DIR", tmpDir)
+func TestEndToEndSaveListCurrentUseSwapRemove(t *testing.T) {
+	env := newTestCredEnv(t)
 
-	origRead, origWrite := readCredFn, writeCredFn
-	t.Cleanup(func() {
-		readCredFn = origRead
-		writeCredFn = origWrite
-	})
+	altRaw := []byte(`{"token":{"access_token":"tok-alt-1","token_type":"Bearer","refresh_token":"ref-alt","expiry":"2026-11-23T14:00:00Z"},"auth_method":"oauth","unified":true,"id_token_email":"alt@example.com","future_flag":true,"nested":{"tier":"pro","quotas":[10,20]}}`)
+	mainRaw := []byte(`{"token":{"access_token":"tok-main-1","token_type":"Bearer","refresh_token":"ref-main","expiry":"2026-11-23T15:00:00Z"},"auth_method":"oauth","unified":true,"id_token_email":"main@example.com","extra_key":"keep-me"}`)
 
-	store := &RawCredential{
-		Target:  TargetGeminiAntigravity,
-		User:    "antigravity",
-		Type:    1,
-		Persist: 2,
-		Blob:    []byte(`{"token":{"access_token":"tok-alt-1","refresh_token":"ref-alt","expiry":"2026-11-23T14:00:00Z"},"id_token_email":"alt@example.com"}`),
-	}
-	readCredFn = func(target string) (*RawCredential, error) {
-		cp := *store
-		cp.Blob = append([]byte(nil), store.Blob...)
-		return &cp, nil
-	}
-	writeCredFn = func(raw *RawCredential) error {
-		cp := *raw
-		cp.Blob = append([]byte(nil), raw.Blob...)
-		store = &cp
-		return nil
-	}
+	env.setLiveBytes(altRaw)
 
-	if _, err := Save("../evil"); err == nil {
-		t.Fatal("expected path traversal account name to fail")
+	cur, err := Current()
+	if err != nil {
+		t.Fatalf("Current failed: %v", err)
+	}
+	if cur.Email != "alt@example.com" || cur.TokenExpiry != "2026-11-23T14:00:00Z" || len(cur.RefreshFP) != 12 {
+		t.Fatalf("unexpected Current: %+v", cur)
 	}
 
 	altInfo, err := Save("alt")
 	if err != nil {
 		t.Fatalf("Save(alt) failed: %v", err)
 	}
-	if altInfo.Email != "alt@example.com" || altInfo.RefreshFP == "" {
+	if altInfo.Name != "alt" || altInfo.Email != "alt@example.com" || altInfo.RefreshFP == "" {
 		t.Fatalf("unexpected altInfo: %+v", altInfo)
 	}
 
-	// Simulate login to second account and save as main.
-	store.Blob = []byte(`{"token":{"access_token":"tok-main-1","refresh_token":"ref-main","expiry":"2026-11-23T15:00:00Z"},"id_token_email":"main@example.com"}`)
+	// Swap with only 1 saved account must fail.
+	if _, err := Swap(); err == nil {
+		t.Fatal("expected Swap with 1 account to fail")
+	}
+
+	// Log in as second account and save as main.
+	env.setLiveBytes(mainRaw)
 	if _, err := Save("main"); err != nil {
 		t.Fatalf("Save(main) failed: %v", err)
 	}
-
-	// Simulate access_token refresh on active main before switching away.
-	store.Blob = []byte(`{"token":{"access_token":"tok-main-refreshed","refresh_token":"ref-main","expiry":"2026-11-23T16:00:00Z"},"id_token_email":"main@example.com"}`)
 
 	list, err := List()
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
-	if len(list) != 2 || list[0].Name != "alt" || list[0].Active || list[1].Name != "main" || !list[1].Active {
+	if len(list) != 2 {
+		t.Fatalf("expected 2 accounts, got %+v", list)
+	}
+	if list[0].Name != "alt" || list[0].Active || list[1].Name != "main" || !list[1].Active {
 		t.Fatalf("unexpected list state: %+v", list)
 	}
 
-	// Swap main -> alt (no reload).
-	swapped, _, err := Swap(false, ReloadOptions{})
+	// Use(alt) must restore exact raw bytes including unified and extra fields.
+	used, err := Use("alt")
 	if err != nil {
-		t.Fatalf("Swap failed: %v", err)
+		t.Fatalf("Use(alt) failed: %v", err)
 	}
-	if swapped.Name != "alt" || !strings.Contains(string(store.Blob), "tok-alt-1") {
-		t.Fatalf("expected active store to switch to alt, got %+v / %s", swapped, string(store.Blob))
+	if used.Name != "alt" || used.Email != "alt@example.com" {
+		t.Fatalf("unexpected Use(alt) result: %+v", used)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, altRaw) {
+		t.Fatalf("live bytes mismatch after Use(alt):\ngot:  %s\nwant: %s", got, altRaw)
 	}
 
-	// Swap alt -> main and confirm the refreshed main token was synced before switching away earlier.
-	swapped2, _, err := Swap(false, ReloadOptions{})
+	// Swap alt -> main must preserve mainRaw verbatim.
+	swapped, err := Swap()
 	if err != nil {
-		t.Fatalf("second Swap failed: %v", err)
+		t.Fatalf("Swap() alt->main failed: %v", err)
 	}
-	if swapped2.Name != "main" || !strings.Contains(string(store.Blob), "tok-main-refreshed") {
-		t.Fatalf("expected synced tok-main-refreshed on swap back, got %s", string(store.Blob))
+	if swapped.Name != "main" {
+		t.Fatalf("expected swap to main, got %+v", swapped)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, mainRaw) {
+		t.Fatalf("live bytes mismatch after Swap to main:\ngot:  %s\nwant: %s", got, mainRaw)
+	}
+
+	// Swap main -> alt must preserve altRaw verbatim.
+	swapped2, err := Swap()
+	if err != nil {
+		t.Fatalf("Swap() main->alt failed: %v", err)
+	}
+	if swapped2.Name != "alt" {
+		t.Fatalf("expected swap to alt, got %+v", swapped2)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, altRaw) {
+		t.Fatalf("live bytes mismatch after Swap back to alt:\ngot:  %s\nwant: %s", got, altRaw)
+	}
+
+	// Remove alt and verify only main remains.
+	if err := Remove("alt"); err != nil {
+		t.Fatalf("Remove(alt) failed: %v", err)
+	}
+	listAfter, err := List()
+	if err != nil {
+		t.Fatalf("List after Remove failed: %v", err)
+	}
+	if len(listAfter) != 1 || listAfter[0].Name != "main" {
+		t.Fatalf("expected only main after removing alt, got %+v", listAfter)
 	}
 }
 
-func TestReloadAgyPanesUsesExactConversationIDAndSkipsBusy(t *testing.T) {
-	t.Setenv("AGY_AUTH_DIR", t.TempDir())
-	origHerdr, origSleep, origCompact := runHerdrFn, sleepFn, compactOverrideFn
-	t.Cleanup(func() {
-		runHerdrFn = origHerdr
-		sleepFn = origSleep
-		compactOverrideFn = origCompact
-	})
-	sleepFn = func(time.Duration) {}
-	compactOverrideFn = func() string { return "200K" }
+func TestSyncActiveProfilePreservesRefreshedToken(t *testing.T) {
+	env := newTestCredEnv(t)
 
-	listCalls := 0
-	var sentCmds []string
+	altRaw := []byte(`{"token":{"access_token":"tok-alt-1","token_type":"Bearer","refresh_token":"ref-alt","expiry":"2026-11-23T14:00:00Z"},"unified":true,"id_token_email":"alt@example.com"}`)
+	mainRaw := []byte(`{"token":{"access_token":"tok-main-1","token_type":"Bearer","refresh_token":"ref-main","expiry":"2026-11-23T15:00:00Z"},"unified":true,"id_token_email":"main@example.com","extra":{"v":1}}`)
+	mainRefreshed := []byte(`{"token":{"access_token":"tok-main-refreshed","token_type":"Bearer","refresh_token":"ref-main","expiry":"2026-11-23T17:00:00Z"},"unified":true,"id_token_email":"main@example.com","extra":{"v":2}}`)
 
-	runHerdrFn = func(args ...string) ([]byte, error) {
-		if len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
-			listCalls++
-			// Call 1: w15:p1 has agent_session; w14:p8 has no agent_session (will be read from /exit footer); w15:p3 is working.
-			// Call 2: w15:p1 and w14:p8 exited.
-			// Call 3 (second reload back-to-back): w15:p1 has empty agent_session -> must come from pane_sessions.json!
-			// Call 4: w15:p1 exited.
-			resp := herdrPaneListResp{}
-			agentAfter := "agy"
-			if listCalls == 2 || listCalls == 4 {
-				agentAfter = ""
-			}
-			w15p1Session := "1e3beae7-c35d-4522-8b0c-5174649701e5"
-			if listCalls >= 3 {
-				w15p1Session = "" // simulate herdr not yet re-reporting agent_session before next message
-			}
-			resp.Result.Panes = []herdrPane{
-				{PaneID: "w14:p1", Agent: "agy", AgentStatus: "working", CWD: `C:\Users\Anek`},
-				{PaneID: "w15:p1", Agent: agentAfter, AgentStatus: "idle", CWD: `C:\Users\Anek\mandate`, AgentSession: struct {
-					Agent string `json:"agent"`
-					Kind  string `json:"kind"`
-					Value string `json:"value"`
-				}{Agent: "agy", Kind: "id", Value: w15p1Session}},
-				{PaneID: "w15:p3", Agent: "agy", AgentStatus: "working", CWD: `C:\Users\Anek\assistant`, AgentSession: struct {
-					Agent string `json:"agent"`
-					Kind  string `json:"kind"`
-					Value string `json:"value"`
-				}{Agent: "agy", Kind: "id", Value: "cdbfe674-88d4-4a5c-8e0b-be64baaccb7e"}},
-				{PaneID: "w14:p8", Agent: agentAfter, AgentStatus: "idle", CWD: `C:\Users\Anek`},
-				{PaneID: "w15:p2", Agent: "omp", AgentStatus: "idle", CWD: `C:\Users\Anek\timbre`},
-			}
-			return json.Marshal(resp)
-		}
-		if len(args) >= 3 && args[0] == "pane" && args[1] == "read" {
-			if args[2] == "w14:p8" && listCalls == 2 {
-				return []byte("Resume with -c (or command below):\nagy --conversation=995ef162-24e3-416f-896e-5c2783c3d2c8\n"), nil
-			}
-			return []byte("C:\\Users\\Anek>\n"), nil
-		}
-		sentCmds = append(sentCmds, strings.Join(args, " "))
-		return []byte("{}"), nil
+	env.setLiveBytes(altRaw)
+	if _, err := Save("alt"); err != nil {
+		t.Fatalf("Save(alt) failed: %v", err)
 	}
 
-	res, err := ReloadAgyPanes(ReloadOptions{
-		SkipPaneID:  "w14:p1",
-		ForceBusy:   false,
-		ExitTimeout: time.Second,
-	})
+	env.setLiveBytes(mainRaw)
+	if _, err := Save("main"); err != nil {
+		t.Fatalf("Save(main) failed: %v", err)
+	}
+
+	// Simulate agy refreshing access_token in the live credential store.
+	env.setLiveBytes(mainRefreshed)
+
+	// Re-using the already-active profile must keep the refreshed token.
+	if _, err := Use("main"); err != nil {
+		t.Fatalf("Use(main) failed: %v", err)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, mainRefreshed) {
+		t.Fatalf("Use on active profile clobbered refreshed token:\ngot:  %s\nwant: %s", got, mainRefreshed)
+	}
+
+	// Switching away to alt and back to main must retain mainRefreshed verbatim.
+	if _, err := Use("alt"); err != nil {
+		t.Fatalf("Use(alt) failed: %v", err)
+	}
+	if _, err := Swap(); err != nil {
+		t.Fatalf("Swap back to main failed: %v", err)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, mainRefreshed) {
+		t.Fatalf("expected synced mainRefreshed on swap back:\ngot:  %s\nwant: %s", got, mainRefreshed)
+	}
+}
+
+func TestOverwriteDuplicateProfileName(t *testing.T) {
+	env := newTestCredEnv(t)
+
+	v1 := []byte(`{"token":{"access_token":"tok-v1","refresh_token":"ref-1","expiry":"2026-11-23T14:00:00Z"},"unified":true,"id_token_email":"old@example.com"}`)
+	v2 := []byte(`{"token":{"access_token":"tok-v2","refresh_token":"ref-2","expiry":"2026-11-23T18:00:00Z"},"unified":true,"id_token_email":"new@example.com"}`)
+
+	env.setLiveBytes(v1)
+	if _, err := Save("main"); err != nil {
+		t.Fatalf("first Save(main) failed: %v", err)
+	}
+
+	env.setLiveBytes(v2)
+	info, err := Save("main")
 	if err != nil {
-		t.Fatalf("ReloadAgyPanes #1 failed: %v", err)
+		t.Fatalf("second Save(main) failed: %v", err)
 	}
-	if len(res.SkippedBusy) != 1 || res.SkippedBusy[0] != "w15:p3" {
-		t.Fatalf("expected w15:p3 skipped as busy, got %+v", res.SkippedBusy)
-	}
-	if len(res.Reloaded) != 2 {
-		t.Fatalf("expected 2 reloaded panes, got %+v", res.Reloaded)
-	}
-	joined := strings.Join(sentCmds, "\n")
-	if !strings.Contains(joined, "AGY_CLI_AUTO_COMPACT_OVERRIDE='200K'; agy --conversation=1e3beae7-c35d-4522-8b0c-5174649701e5") &&
-		!strings.Contains(joined, "AGY_CLI_AUTO_COMPACT_OVERRIDE=200K agy --conversation=1e3beae7-c35d-4522-8b0c-5174649701e5") {
-		t.Fatalf("expected auto-compact override + exact --conversation= resume for w15:p1, got:\n%s", joined)
-	}
-	if !strings.Contains(joined, "agy --conversation=995ef162-24e3-416f-896e-5c2783c3d2c8") {
-		t.Fatalf("expected /exit footer parsed --conversation= for w14:p8, got:\n%s", joined)
-	}
-	if strings.Contains(joined, "w15:p3") || strings.Contains(joined, "w14:p1") || strings.Contains(joined, "w15:p2") {
-		t.Fatalf("should not touch skipped/busy/omp panes, got:\n%s", joined)
+	if info.Email != "new@example.com" {
+		t.Fatalf("expected updated email new@example.com, got %q", info.Email)
 	}
 
-	// Second back-to-back reload when herdr reports empty agent_session and /exit prints no footer:
-	// must recover both exact UUIDs from pane_sessions.json!
-	sentCmds = nil
-	res2, err := ReloadAgyPanes(ReloadOptions{
-		SkipPaneID:  "w14:p1",
-		ForceBusy:   false,
-		ExitTimeout: time.Second,
-	})
+	list, err := List()
 	if err != nil {
-		t.Fatalf("ReloadAgyPanes #2 failed: %v", err)
+		t.Fatalf("List failed: %v", err)
 	}
-	if len(res2.Reloaded) != 2 {
-		t.Fatalf("expected 2 reloaded panes on #2, got %+v", res2.Reloaded)
+	if len(list) != 1 || list[0].Name != "main" || list[0].Email != "new@example.com" || !list[0].Active {
+		t.Fatalf("expected single overwritten main profile, got %+v", list)
 	}
-	joined2 := strings.Join(sentCmds, "\n")
-	if !strings.Contains(joined2, "agy --conversation=1e3beae7-c35d-4522-8b0c-5174649701e5") {
-		t.Fatalf("expected cached --conversation= on back-to-back reload for w15:p1, got:\n%s", joined2)
+}
+
+func TestMissingAndInvalidProfilesAndPayloads(t *testing.T) {
+	env := newTestCredEnv(t)
+
+	// Missing live token file: Current and Save fail, List succeeds with empty slice.
+	if _, err := Current(); err == nil {
+		t.Fatal("expected Current to fail when live credential is missing")
 	}
-	if !strings.Contains(joined2, "agy --conversation=995ef162-24e3-416f-896e-5c2783c3d2c8") {
-		t.Fatalf("expected cached --conversation= on back-to-back reload for w14:p8, got:\n%s", joined2)
+	if _, err := Save("main"); err == nil {
+		t.Fatal("expected Save to fail when live credential is missing")
+	}
+	if list, err := List(); err != nil || len(list) != 0 {
+		t.Fatalf("expected empty List without error when auth dir missing, got list=%+v err=%v", list, err)
 	}
 
-	// Reject malformed compact overrides (no shell injection).
-	if got := buildRelaunchCommand("abc12345", "powershell.exe", "200K; calc.exe"); got != "agy --conversation=abc12345" {
-		t.Fatalf("expected unsafe override to be ignored, got %q", got)
+	// Invalid JSON in live credential: Current and Save fail.
+	for _, bad := range [][]byte{
+		[]byte(""),
+		[]byte("   "),
+		[]byte("{not-json"),
+		[]byte("[]"),
+		[]byte("null"),
+		[]byte(`"just-a-string"`),
+	} {
+		env.setLiveBytes(bad)
+		if _, err := Current(); err == nil {
+			t.Fatalf("expected Current to reject %q", string(bad))
+		}
+		if _, err := Save("main"); err == nil {
+			t.Fatalf("expected Save to reject %q", string(bad))
+		}
+	}
+
+	// Valid live credential for name validation tests.
+	validRaw := []byte(`{"token":{"access_token":"tok","refresh_token":"ref","expiry":"2026-11-23T14:00:00Z"},"unified":true,"id_token_email":"u@example.com"}`)
+	env.setLiveBytes(validRaw)
+
+	// Path traversal and invalid profile names must be rejected by Save, Use, Remove.
+	invalidNames := []string{
+		"",
+		"   ",
+		"../evil",
+		"..\\evil",
+		"a/b",
+		"a\\b",
+		"main.json",
+		"has space",
+		"semi;colon",
+		strings.Repeat("a", 129),
+	}
+	for _, name := range invalidNames {
+		if _, err := Save(name); err == nil {
+			t.Fatalf("expected Save(%q) to fail", name)
+		}
+		if _, err := Use(name); err == nil {
+			t.Fatalf("expected Use(%q) to fail", name)
+		}
+		if err := Remove(name); err == nil {
+			t.Fatalf("expected Remove(%q) to fail", name)
+		}
+	}
+
+	// Missing profile names for Use and Remove.
+	if _, err := Use("does-not-exist"); err == nil {
+		t.Fatal("expected Use(does-not-exist) to fail")
+	}
+	if err := Remove("does-not-exist"); err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected Remove(does-not-exist) to wrap os.ErrNotExist, got %v", err)
+	}
+
+	// Save valid profile, remove live token, then Use restores it cleanly.
+	if _, err := Save("main"); err != nil {
+		t.Fatalf("Save(main) failed: %v", err)
+	}
+	env.removeLive()
+	if _, err := Use("main"); err != nil {
+		t.Fatalf("Use(main) with missing live file failed: %v", err)
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, validRaw) {
+		t.Fatalf("expected Use(main) to restore validRaw, got %s", got)
+	}
+
+	// Corrupt profile JSON and corrupt raw_json inside a profile must fail Use without clobbering live token.
+	if err := os.WriteFile(filepath.Join(env.authDir, "corrupt.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt.json failed: %v", err)
+	}
+	if _, err := Use("corrupt"); err == nil {
+		t.Fatal("expected Use(corrupt) to fail")
+	}
+
+	badRawProfile, _ := json.Marshal(StoredCred{Name: "badraw", RawJSON: "{not-json"})
+	if err := os.WriteFile(filepath.Join(env.authDir, "badraw.json"), badRawProfile, 0o600); err != nil {
+		t.Fatalf("WriteFile badraw.json failed: %v", err)
+	}
+	if _, err := Use("badraw"); err == nil {
+		t.Fatal("expected Use(badraw) to fail")
+	}
+	if got := env.getLiveBytes(); !bytes.Equal(got, validRaw) {
+		t.Fatalf("corrupt Use clobbered live credential: got %s", got)
+	}
+}
+
+func TestRunCLISubcommands(t *testing.T) {
+	env := newTestCredEnv(t)
+
+	raw1 := []byte(`{"token":{"access_token":"t1","refresh_token":"r1","expiry":"2026-11-23T14:00:00Z"},"unified":true,"id_token_email":"one@example.com"}`)
+	raw2 := []byte(`{"token":{"access_token":"t2","refresh_token":"r2","expiry":"2026-11-23T15:00:00Z"},"unified":true,"id_token_email":"two@example.com"}`)
+
+	if code := Run(nil); code != 1 {
+		t.Fatalf("Run(nil) = %d, want 1", code)
+	}
+	if code := Run([]string{"help"}); code != 0 {
+		t.Fatalf("Run(help) = %d, want 0", code)
+	}
+	if code := Run([]string{"reload"}); code != 1 {
+		t.Fatalf("Run(reload) = %d, want 1 (removed subcommand)", code)
+	}
+	if code := Run([]string{"list"}); code != 0 {
+		t.Fatalf("Run(list) on empty dir = %d, want 0", code)
+	}
+
+	env.setLiveBytes(raw1)
+	if code := Run([]string{"save", "one"}); code != 0 {
+		t.Fatalf("Run(save one) = %d, want 0", code)
+	}
+	if code := Run([]string{"current"}); code != 0 {
+		t.Fatalf("Run(current) = %d, want 0", code)
+	}
+
+	env.setLiveBytes(raw2)
+	if code := Run([]string{"save", "two"}); code != 0 {
+		t.Fatalf("Run(save two) = %d, want 0", code)
+	}
+	if code := Run([]string{"list"}); code != 0 {
+		t.Fatalf("Run(list) = %d, want 0", code)
+	}
+	if code := Run([]string{"use", "one", "--no-reload"}); code != 1 {
+		t.Fatalf("Run(use one --no-reload) = %d, want 1 (removed flag)", code)
+	}
+	if code := Run([]string{"use", "one"}); code != 0 {
+		t.Fatalf("Run(use one) = %d, want 0", code)
+	}
+	if !bytes.Equal(env.getLiveBytes(), raw1) {
+		t.Fatalf("expected raw1 active after Run(use one)")
+	}
+	if code := Run([]string{"swap"}); code != 0 {
+		t.Fatalf("Run(swap) = %d, want 0", code)
+	}
+	if !bytes.Equal(env.getLiveBytes(), raw2) {
+		t.Fatalf("expected raw2 active after Run(swap)")
+	}
+	if code := Run([]string{"rm", "one"}); code != 0 {
+		t.Fatalf("Run(rm one) = %d, want 0", code)
 	}
 }

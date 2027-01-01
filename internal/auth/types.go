@@ -2,7 +2,10 @@ package auth
 
 import "time"
 
-const TargetGeminiAntigravity = "gemini:antigravity"
+const (
+	TargetGeminiAntigravity = "gemini:antigravity"
+	maxCredBlobSize         = 1 << 20 // 1 MiB safety bound
+)
 
 type RawCredential struct {
 	Target  string
@@ -34,18 +37,6 @@ type AccountInfo struct {
 	SavedAt     string `json:"saved_at,omitempty"`
 }
 
-type ReloadOptions struct {
-	SkipPaneID  string
-	ForceBusy   bool
-	ExitTimeout time.Duration
-}
-
-type ReloadResult struct {
-	Reloaded    []string
-	SkippedBusy []string
-	Failed      []string
-}
-
 type oauthPayload struct {
 	Token struct {
 		AccessToken  string `json:"access_token"`
@@ -55,5 +46,6 @@ type oauthPayload struct {
 		ExpiresIn    int    `json:"expires_in"`
 	} `json:"token"`
 	AuthMethod   string `json:"auth_method"`
+	Unified      bool   `json:"unified"`
 	IDTokenEmail string `json:"id_token_email"`
 }
