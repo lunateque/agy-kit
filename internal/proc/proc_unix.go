@@ -30,23 +30,6 @@ func Configure(cmd *exec.Cmd) {
 	}
 }
 
-// StartDetached spawns a background worker in its own session (Setsid only;
-// never combine Setsid and Setpgid, which fails with EPERM on Unix).
-func StartDetached(bin string, args []string, dir string, env []string) (bool, error) {
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = dir
-	cmd.Env = env
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return false, err
-	}
-	_ = cmd.Process.Release()
-	return false, nil
-}
-
 // StartTracked starts cmd in its own process group.
 func StartTracked(cmd *exec.Cmd) (*Handle, error) {
 	if err := cmd.Start(); err != nil {

@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -44,6 +46,17 @@ func TestValidateSpecGuardrails(t *testing.T) {
 }
 
 func TestBuildCommandSendsPromptViaStdin(t *testing.T) {
+	// Provide a stub omp binary on PATH so this test does not depend on host tools.
+	binDir := t.TempDir()
+	binName := "omp"
+	if runtime.GOOS == "windows" {
+		binName = "omp.exe"
+	}
+	if err := os.WriteFile(filepath.Join(binDir, binName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	spec := AgentSpec{
 		Backend: "omp",
 		Model:   "anthropic/claude-opus-5-5",

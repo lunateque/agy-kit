@@ -27,7 +27,7 @@ func SafeID(id string) string {
 }
 
 // ValidateStrictID verifies an ID contains only [A-Za-z0-9_-] and is non-empty,
-// preventing path traversal when used in CLI flags like --conv.
+// preventing path traversal for account names and conversation IDs.
 func ValidateStrictID(id string) error {
 	if id == "" || len(id) > 128 {
 		return errors.New("invalid conversation id length")

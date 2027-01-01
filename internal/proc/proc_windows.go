@@ -20,9 +20,7 @@ const (
 	jobObjectLimitKillOnJobClose    = 0x00002000
 	processAccessForJob             = 0x0001 | 0x0100 // PROCESS_TERMINATE | PROCESS_SET_QUOTA
 
-	createNewProcessGroup  = 0x00000200
-	createNoWindow         = 0x08000000
-	createBreakawayFromJob = 0x01000000
+	createNoWindow = 0x08000000
 )
 
 type jobObjectBasicLimitInfo struct {
@@ -93,34 +91,6 @@ func Configure(cmd *exec.Cmd) {
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
 	}
-}
-
-// StartDetached starts a detached background worker without flashing a console
-// window. Tries CREATE_BREAKAWAY_FROM_JOB first so a parent hook Job Object
-// won't terminate the worker; falls back cleanly and reports usedFallback.
-func StartDetached(bin string, args []string, dir string, env []string) (usedFallback bool, err error) {
-	spawn := func(flags uint32) error {
-		cmd := exec.Command(bin, args...)
-		cmd.Dir = dir
-		cmd.Env = env
-		cmd.Stdin = nil
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow:    true,
-			CreationFlags: flags,
-		}
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		_ = cmd.Process.Release()
-		return nil
-	}
-
-	if err := spawn(createBreakawayFromJob | createNewProcessGroup | createNoWindow); err == nil {
-		return false, nil
-	}
-	return true, spawn(createNewProcessGroup | createNoWindow)
 }
 
 func killTreeFallback(pid int) {

@@ -97,7 +97,6 @@ type Config struct {
 	QuotaFilter string `json:"quota_filter"` // "all" | "active" | "gemini" | "claude" | comma-separated substrings
 	ShowCost    bool   `json:"show_cost"`    // show $ cost / session totals
 	MaxLines    int    `json:"max_lines"`    // 1 or 2
-	ShowAdvisor *bool  `json:"show_advisor,omitempty"` // show advisor badge (default true)
 }
 
 func defaultConfig() Config {
@@ -277,7 +276,7 @@ func saveJSONAtomic(path string, v any) error {
 
 // withConvLock serializes concurrent hook invocations (e.g. post-invocation + stop)
 // for the same conversation using an OS kernel file lock (LockFileEx / flock).
-// If the lock cannot be acquired within 500ms, fn is skipped rather than running unlocked.
+// If the lock cannot be acquired within 500ms, fn is skipped so no unlocked critical section runs.
 func withConvLock(lockPath string, fn func()) {
 	_ = fsutil.WithKernelLock(lockPath, 500*time.Millisecond, fn)
 }
@@ -1091,16 +1090,6 @@ func renderStatusLine(in StatusLineInput, st ConvState, maxWidth int, cfg Config
 			}
 		}
 
-		if cfg.ShowAdvisor == nil || *cfg.ShowAdvisor {
-			convID := in.ConversationID
-			if convID == "" {
-				convID = in.SessionID
-			}
-			if badge := formatAdvisorBadge(convID, tier); badge != "" {
-				parts = append(parts, badge)
-			}
-		}
-
 		return strings.Join(parts, sep)
 	}
 
@@ -1183,101 +1172,6 @@ func runStatusLine() {
 	}
 
 	fmt.Print(renderStatusLine(in, st, resolveWidth(in), loadConfig()))
-}
-
-type advisorBadgeFile struct {
-	V          int    `json:"v"`
-	Status     string `json:"status"`
-	Advisor    string `json:"advisor"`
-	NotesCount int    `json:"notes_count"`
-	Pending    int    `json:"pending"`
-	UpdatedMs  int64  `json:"updated_ms"`
-}
-
-type advisorConfigLite struct {
-	Enabled     bool   `json:"enabled"`
-	AdvisorName string `json:"advisor_name"`
-}
-
-func formatAdvisorBadge(convID string, tier int) string {
-	advDir := strings.TrimSpace(os.Getenv("AGY_ADVISOR_DIR"))
-	if advDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ""
-		}
-		advDir = filepath.Join(home, ".agy-advisor")
-	}
-
-	// Read global advisor config first so disabled hides the badge immediately and
-	// fresh sessions (before first message / before convID is assigned) still show armed state.
-	cfgData, cfgErr := fsutil.ReadFileShared(filepath.Join(advDir, "config.json"))
-	if cfgErr != nil {
-		return ""
-	}
-	var acfg advisorConfigLite
-	if json.Unmarshal(cfgData, &acfg) != nil || !acfg.Enabled {
-		return ""
-	}
-	defaultName := acfg.AdvisorName
-	if defaultName == "" {
-		defaultName = "Opus"
-	}
-
-	var b advisorBadgeFile
-	hasConvBadge := false
-	if convID != "" {
-		badgePath := filepath.Join(advDir, "convs", safeID(convID), "badge.json")
-		if data, err := fsutil.ReadFileShared(badgePath); err == nil {
-			if json.Unmarshal(data, &b) == nil && b.V == 1 {
-				hasConvBadge = true
-			}
-		}
-	}
-
-	if !hasConvBadge {
-		// Armed & standing by for first coding turn.
-		if tier >= 2 {
-			return fmt.Sprintf("%s◎%s", cPurple, cReset)
-		}
-		return fmt.Sprintf("%s◎ %s%s", cPurple, defaultName, cReset)
-	}
-	if b.Status == "disabled" {
-		return ""
-	}
-	name := b.Advisor
-	if name == "" {
-		name = defaultName
-	}
-	status := b.Status
-	// Never display stuck "reviewing" forever if a background worker died mid-call.
-	if status == "reviewing" && b.UpdatedMs > 0 && time.Since(time.UnixMilli(b.UpdatedMs)) > 150*time.Second {
-		status = "stale"
-	}
-	switch status {
-	case "reviewing":
-		if tier >= 2 {
-			return fmt.Sprintf("%s◉%s", cCyan, cReset)
-		}
-		return fmt.Sprintf("%s◉ %s%s", cCyan, name, cReset)
-	case "stale":
-		return fmt.Sprintf("%s◎ stale%s", cDim, cReset)
-	case "quota":
-		return fmt.Sprintf("%s◎ quota%s", cYellow, cReset)
-	case "backoff":
-		return fmt.Sprintf("%s◎ err%s", cRed, cReset)
-	default:
-		if b.NotesCount > 0 {
-			if tier >= 2 {
-				return fmt.Sprintf("%s◉%d%s", cGreen, b.NotesCount, cReset)
-			}
-			return fmt.Sprintf("%s◉ %s:%d%s", cGreen, name, b.NotesCount, cReset)
-		}
-		if tier >= 2 {
-			return fmt.Sprintf("%s◎%s", cPurple, cReset)
-		}
-		return fmt.Sprintf("%s◎ %s%s", cPurple, name, cReset)
-	}
 }
 
 // --- Config CLI ---

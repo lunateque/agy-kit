@@ -21,28 +21,5 @@
         "timeout": 5
       }
     ]
-  },
-  "advisor": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "agy-kit advisor hook pre-invocation",
-        "timeout": 5
-      }
-    ],
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "agy-kit advisor hook post-invocation",
-        "timeout": 5
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "agy-kit advisor hook stop",
-        "timeout": 30
-      }
-    ]
   }
 }
